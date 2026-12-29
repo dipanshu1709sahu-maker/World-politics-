@@ -1,5 +1,5 @@
-import { BilateralRelation, CommodityId, Country, ProposedDeal, WeaponType } from './types';
-import { WEAPON_CATALOG } from './worldData';
+import { BilateralRelation, CommodityId, Country, CountryGroup, GroupProposedDeal, ProposedDeal, WeaponType } from './types';
+import { COMMODITY_MAP, WEAPON_CATALOG } from './worldData';
 import { uid } from './simulation';
 
 export interface OfflineSummitResult {
@@ -243,5 +243,175 @@ export function runOfflineSummitReply(
     reply: useHi
       ? `Namaskar ${player.leaderName} ji, ${partner.capital} mein aapka swagat hai. Hamara current bond ${rel >= 0 ? `+${rel}` : rel} aur tariff ${relation.tariff}% hai. Aap kis vishay par samjhota karna chahte hain — Trade/Tariff, Joint Factory, Defense Weapons, Non-Aggression Peace Pact, ya UN support?`
       : `Welcome to ${partner.capital}, ${player.leaderName}. With our bond at ${rel >= 0 ? `+${rel}` : rel} and tariff at ${relation.tariff}%, let us talk specifics — tariffs & trade, joint factories, defense weapons, a peace pact, or UN voting support.`,
+  };
+}
+
+export interface OfflineGroupReply {
+  countryId: string;
+  mood: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  text: string;
+}
+
+export function runOfflineGroupReplies(
+  group: CountryGroup,
+  userMessage: string,
+  player: Country,
+  members: Country[],
+  marketPrices: Record<CommodityId, number>,
+  language: 'en' | 'hi'
+): { replies: OfflineGroupReply[]; deal?: GroupProposedDeal } {
+  const lower = userMessage.toLowerCase();
+  const useHi = language === 'hi' || detectHinglish(userMessage);
+  const speakers = members.slice(0, Math.min(3, members.length));
+  if (speakers.length === 0) return { replies: [] };
+
+  const detectCommodity = (): CommodityId => {
+    if (/oil|gas|energy|tel|petrol/i.test(lower)) return 'oil_gas';
+    if (/chip|semi/i.test(lower)) return 'semiconductors';
+    if (/pharma|med|dawai/i.test(lower)) return 'pharma';
+    if (/steel|iron|loha/i.test(lower)) return 'steel';
+    if (/grain|food|wheat|anaj/i.test(lower)) return 'grain';
+    if (/it|tech|software/i.test(lower)) return 'it_services';
+    if (/textile|kapda|cloth/i.test(lower)) return 'textiles';
+    if (/defense|weapon|hathiyar/i.test(lower)) return 'defense_tech';
+    return 'oil_gas';
+  };
+
+  // 1. Supply Withholding / Stockpiling
+  if (/(withhold|stock|hoard|rok|jama|supply\s*cut|cut\s*supply|reserve)/i.test(lower)) {
+    const com = detectCommodity();
+    const comName = COMMODITY_MAP[com].name;
+    const hold = lower.includes('release') || lower.includes('chhod') ? 0 : 35;
+    return {
+      replies: speakers.map((m, i) => ({
+        countryId: m.id,
+        mood: 'PRAGMATIC',
+        text: useHi
+          ? i === 0
+            ? `Sahi vichar hai! Agar hum sab ${comName} ki ${hold}% supply stock kar dein to market tight hoga aur rate badh jayega.`
+            : `${m.name} bhi sahmat hai — joint supply control se sabhi members ko behtar daam milenge.`
+          : i === 0
+            ? `Agreed. If ${group.name} coordinates a ${hold}% reserve hold on ${comName}, global scarcity will push prices higher.`
+            : `${m.name} backs this supply discipline for mutual revenue stability.`,
+      })),
+      deal: {
+        id: uid('gdeal'),
+        type: 'GROUP_WITHHOLD',
+        title: `${group.name}: ${hold}% ${comName} Stockpile Hold`,
+        summary: `All ${group.memberIds.length} members withhold ${hold}% of surplus ${comName} to move market rates.`,
+        commodity: com,
+        withholdPct: hold,
+        relationDelta: 8,
+      },
+    };
+  }
+
+  // 2. Price Fixing / Cartel Deal
+  if (/(price|rate|kimat|daam|cartel|fix|expensive|cheap|badha|ghata)/i.test(lower)) {
+    const com = detectCommodity();
+    const comName = COMMODITY_MAP[com].name;
+    const cur = marketPrices[com];
+    const lowered = /(low|cheap|cut|drop|kam|sasta|ghata)/i.test(lower);
+    const numMatch = userMessage.match(/\$?\s*(\d{2,3})/);
+    const target = numMatch
+      ? Math.max(12, Math.min(350, Number(numMatch[1])))
+      : Number((cur * (lowered ? 0.82 : 1.24)).toFixed(1));
+    return {
+      replies: speakers.map((m, i) => ({
+        countryId: m.id,
+        mood: 'WARM',
+        text: useHi
+          ? i === 0
+            ? `${group.name} milkar ${comName} ka target rate $${target}M/unit fix kar sakta hai (abhi $${cur}M hai).`
+            : `${m.name} is price deal par sign karne ke liye taiyaar hai.`
+          : i === 0
+            ? `${group.name} can coordinate a target benchmark of $${target}M/unit for ${comName} (currently $${cur}M).`
+            : `${m.name} supports ratifying this shared pricing accord below.`,
+      })),
+      deal: {
+        id: uid('gdeal'),
+        type: 'GROUP_PRICE_DEAL',
+        title: `Set ${comName} Target Rate at $${target}M`,
+        summary: `Members coordinate exports to pull global ${comName} price toward $${target}M/unit for 10 quarters.`,
+        commodity: com,
+        targetPriceM: target,
+        relationDelta: 9,
+      },
+    };
+  }
+
+  // 3. Group Tariff Agreement (default 18% negotiation!)
+  if (/(tariff|tax|duty|terrif|terif|shulk|custom)/i.test(lower)) {
+    const curT = group.sharedTariffPct ?? 18;
+    const numMatch = userMessage.match(/(\d{1,2})\s*%/);
+    const raise = /(raise|up|high|increase|badha)/i.test(lower);
+    const newT = numMatch ? Math.min(50, Math.max(0, Number(numMatch[1]))) : raise ? Math.min(50, curT + 6) : Math.max(4, curT - 6);
+    return {
+      replies: speakers.map((m, i) => ({
+        countryId: m.id,
+        mood: 'PRAGMATIC',
+        text: useHi
+          ? i === 0
+            ? `Abhi group tariff ${curT}% hai. Agar sabhi member desh ise ${newT}% kar dein to vyapar turant asaan hoga.`
+            : `${m.name} is ${newT}% group tariff deal ko approve karne ke liye taiyaar hai.`
+          : i === 0
+            ? `Our shared group tariff stands at ${curT}%. Moving all members to ${newT}% gives everyone clear terms.`
+            : `${m.name} agrees to align customs duty at ${newT}% within ${group.name}.`,
+      })),
+      deal: {
+        id: uid('gdeal'),
+        type: 'GROUP_TARIFF',
+        title: `Set Group Tariff to ${newT}%`,
+        summary: `Updates bilateral tariff between all ${group.memberIds.length} member nations from ${curT}% to ${newT}%.`,
+        tariffPct: newT,
+        relationDelta: 8,
+      },
+    };
+  }
+
+  // 4. Defense Pact
+  if (/(defense|defence|military|war|raksha|army|ally|security)/i.test(lower)) {
+    return {
+      replies: speakers.map((m, i) => ({
+        countryId: m.id,
+        mood: 'WARM',
+        text: useHi
+          ? i === 0
+            ? `${group.name} mein milkar defense pact karne se sabhi desh surakshit honge.`
+            : `${m.name} joint deterrence pact ka poora samarthan karta hai.`
+          : i === 0
+            ? `A shared defense guarantee inside ${group.name} deters adversaries across our regions.`
+            : `${m.name} is ready to ratify the collective security accord.`,
+      })),
+      deal: {
+        id: uid('gdeal'),
+        type: 'GROUP_DEFENSE_PACT',
+        title: `${group.name} Collective Defense Pact`,
+        summary: `Signs mutual defense pact across all ${group.memberIds.length} member nations.`,
+        relationDelta: 12,
+      },
+    };
+  }
+
+  // 5. Default / Trade Pact
+  return {
+    replies: speakers.map((m, i) => ({
+      countryId: m.id,
+      mood: i === 0 ? 'WARM' : 'PRAGMATIC',
+      text: useHi
+        ? i === 0
+          ? `${player.leaderName} ji, ${group.name} group chat me swagat hai! Yahan aap sabhi se ek saath Tariff (18% default), Price Fix, Supply Stock/Rokna, ya Defense Pact par deal kar sakte hain.`
+          : `${m.name} sahyog ke liye taiyaar hai — koi specific proposal (jaise "oil supply 35% stock karo" ya "tariff 10% karo") bhejein!`
+        : i === 0
+          ? `Good to meet everyone in ${group.name}, ${player.leaderName}. We can negotiate shared tariffs (default 18%), fix commodity prices, coordinate supply withholding, or sign a group pact.`
+          : `${m.name} is online — propose a specific rate, tariff %, or stockpile plan anytime.`,
+    })),
+    deal: {
+      id: uid('gdeal'),
+      type: 'GROUP_TRADE_PACT',
+      title: `${group.name} Free-Trade Cooperation`,
+      summary: `Activates Trade Pacts between all ${group.memberIds.length} group members.`,
+      relationDelta: 7,
+    },
   };
 }

@@ -21,7 +21,9 @@ export type InfoTopicKey =
   | 'colonies'
   | 'bond'
   | 'unVeto'
-  | 'elections';
+  | 'elections'
+  | 'stockpile'
+  | 'groups';
 
 interface TopicContent {
   titleEn: string;
@@ -234,6 +236,26 @@ export const INFO_TOPICS: Record<InfoTopicKey, TopicContent> = {
     howHi: 'आपका वोट प्रतिशत जनता की खुशहाली, GDP ग्रोथ और युद्ध प्रदर्शन पर निर्भर करता है।',
     tipEn: 'You get 3 Campaign Initiatives every year — don’t let them go unused before an election.',
     tipHi: 'हर साल मिलने वाले 3 कैंपेन एक्शन ज़रूर इस्तेमाल करें।',
+  },
+  stockpile: {
+    titleEn: 'Supply Stockpiling & Price Deals',
+    titleHi: 'सप्लाई रोकना (Stockpile) और प्राइस डील',
+    whatEn: 'Prices do not change from production alone. Major nations can hold back supply into strategic reserves or sign cartel price deals.',
+    whatHi: 'कीमत सिर्फ उत्पादन से नहीं बदलती। बड़े देश सप्लाई रोककर स्टॉक कर सकते हैं या दो देश मिलकर रेट फिक्स कर सकते हैं।',
+    howEn: 'Withholding surplus tightens effective market supply and pushes global prices UP. Releasing stockpiles earns instant cash and eases prices.',
+    howHi: 'ज़्यादा % सप्लाई रोकने पर बाज़ार में कमी आती है और रेट बढ़ता है। स्टॉक बेचने पर नकद कमाई होती है।',
+    tipEn: 'Combine stockpiling with a bilateral or Group Cartel Price Deal to steer market rates strongly.',
+    tipHi: 'किसी ग्रुप या दूसरे देश के साथ Price Deal करके रेट अपनी मर्ज़ी से बढ़ाएं या घटाएं।',
+  },
+  groups: {
+    titleEn: 'Custom Groups & Group Chat',
+    titleHi: 'कस्टम ग्रुप और ग्रुप चैट',
+    whatEn: 'Create your own alliance/cartel, give it any name, pick member countries, and chat with all leaders together.',
+    whatHi: 'अपना खुद का ग्रुप बनाएं, मनचाहा नाम दें, देश जोड़ें और सभी नेताओं से एक साथ ग्रुप चैट करें।',
+    howEn: 'Negotiate shared group tariffs (default starts at 18%), coordinated supply holds, cartel prices, trade pacts, or defense pacts.',
+    howHi: 'ग्रुप चैट में सभी के साथ मिलकर टैरिफ (शुरुआती 18%), कीमत फिक्स करना, सप्लाई रोकना या डिफेंस पैक्ट तय करें।',
+    tipEn: 'Type simple Hinglish or English messages like "oil supply 35% stock karo" or "tariff 10% karo".',
+    tipHi: 'आसान Hinglish में लिखें: "oil supply 35% stock karo" या "tariff 10% karo"।',
   },
 };
 

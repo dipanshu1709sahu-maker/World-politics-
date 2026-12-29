@@ -227,6 +227,128 @@ Guidelines:
   }
 });
 
+const groupChatSchema = {
+  type: 'object',
+  properties: {
+    replies: {
+      type: 'array',
+      description: '2 to 3 concise in-character responses from member leaders in the group chat.',
+      items: {
+        type: 'object',
+        properties: {
+          countryId: { type: 'string' },
+          mood: { type: 'string', enum: ['WARM', 'PRAGMATIC', 'CAUTIOUS', 'FIRM', 'HOSTILE'] },
+          text: { type: 'string', description: '1-2 crisp sentences matching English/Hinglish/Hindi style.' },
+        },
+        required: ['countryId', 'text'],
+      },
+    },
+    hasDeal: { type: 'boolean' },
+    deal: {
+      type: 'object',
+      properties: {
+        type: {
+          type: 'string',
+          enum: ['GROUP_TARIFF', 'GROUP_PRICE_DEAL', 'GROUP_WITHHOLD', 'GROUP_TRADE_PACT', 'GROUP_DEFENSE_PACT'],
+        },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        tariffPct: { type: 'integer' },
+        commodity: {
+          type: 'string',
+          enum: ['semiconductors', 'pharma', 'it_services', 'steel', 'oil_gas', 'grain', 'textiles', 'defense_tech'],
+        },
+        targetPriceM: { type: 'number' },
+        withholdPct: { type: 'integer' },
+        relationDelta: { type: 'integer' },
+      },
+      required: ['type', 'title', 'summary'],
+    },
+  },
+  required: ['replies', 'hasDeal'],
+};
+
+app.post('/api/diplomacy/group-talk', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as {
+      groupName: string;
+      purpose: string;
+      sharedTariffPct?: number;
+      userMessage: string;
+      language?: 'en' | 'hi';
+      year: number;
+      quarter: number;
+      player: { id: string; name: string; leaderName: string };
+      members: Array<{ id: string; name: string; leaderName: string; leaderTitle: string; leaderStyle: string }>;
+      history?: Array<{ senderName: string; text: string }>;
+    };
+
+    if (!body?.userMessage || !body?.members?.length || !body?.player?.id) {
+      res.status(400).json({ error: 'Invalid group chat payload.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const roster = body.members
+      .map((m) => `- ${m.id}: ${m.leaderTitle} ${m.leaderName} of ${m.name} (${m.leaderStyle})`)
+      .join('\n');
+    const hist = (body.history || [])
+      .slice(-8)
+      .map((h) => `${h.senderName}: ${h.text}`)
+      .join('\n');
+
+    const sys = `You are simulating a multilateral diplomatic GROUP CHAT for the alliance/group "${body.groupName}" (purpose: ${body.purpose}, current shared tariff: ${body.sharedTariffPct ?? 18}%) in ${body.year} Q${body.quarter}.
+Player Leader: ${body.player.leaderName} (${body.player.name}).
+Other Group Members:
+${roster}
+
+Guidelines:
+- Have 2 or 3 distinct member leaders reply naturally in character (using their exact countryId from the list above).
+- Match the player's language (English, Hinglish, or Hindi).
+- Keep each leader's reply brief (1-2 sharp sentences) like a live multilateral summit chat.
+- If the player talks about setting/lowering/raising tariff, fixing/raising/lowering a commodity price (cartel deal), withholding/stockpiling supply, signing a group free-trade pact, or defense pact, set "hasDeal": true and provide concrete group-wide terms in "deal".`;
+
+    const prompt = hist
+      ? `Recent group chat:\n${hist}\n\n${body.player.leaderName} says: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 member leader replies and optionally propose a binding group deal.`
+      : `${body.player.leaderName} opens the group chat saying: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 member leader replies and optionally propose a binding group deal.`;
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: sys,
+      input: prompt,
+      generation_config: { thinking_level: 'low' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: groupChatSchema,
+      },
+      store: false,
+    });
+
+    const raw = interaction.output_text?.trim();
+    if (!raw) {
+      res.status(502).json({ error: 'Group returned empty response.' });
+      return;
+    }
+
+    const parsed = JSON.parse(raw) as {
+      replies: Array<{ countryId: string; mood?: string; text: string }>;
+      hasDeal: boolean;
+      deal?: Record<string, unknown>;
+    };
+
+    res.json({
+      replies: (parsed.replies || []).slice(0, 3),
+      deal: parsed.hasDeal && parsed.deal ? parsed.deal : undefined,
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Group chat failed.';
+    console.error('[/api/diplomacy/group-talk] error:', err);
+    const status = message.includes('API_KEY') || message.includes('GEMINI_API_KEY') ? 500 : 502;
+    res.status(status).json({ error: message });
+  }
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

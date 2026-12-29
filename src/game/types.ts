@@ -61,9 +61,75 @@ export interface CommodityDef {
 export interface MarketState {
   prices: Record<CommodityId, number>;
   prevPrices: Record<CommodityId, number>;
-  globalSupply: Record<CommodityId, number>;
+  globalSupply: Record<CommodityId, number>; // effective market supply (raw - withheld)
+  rawSupply: Record<CommodityId, number>; // raw factory production
+  withheldSupply: Record<CommodityId, number>; // units hoarded/withheld by nations
   globalDemand: Record<CommodityId, number>;
   priceHistory: Record<CommodityId, number[]>;
+}
+
+export interface PriceDeal {
+  id: string;
+  commodity: CommodityId;
+  targetPriceM: number; // agreed price per unit in $M
+  partyIds: string[]; // participating nations
+  label: string;
+  expiresTurn: number;
+  createdTurn: number;
+}
+
+export interface SalesRecord {
+  id: string;
+  turn: number;
+  year: number;
+  quarter: number;
+  sellerId: string;
+  buyerId: string;
+  category: 'COMMODITY' | 'ARMS' | 'DEAL';
+  itemName: string;
+  commodity?: CommodityId;
+  quantity: number;
+  unitPriceM: number; // price per unit ($M)
+  totalValueB: number; // total sale amount ($B)
+  tariffPct: number;
+}
+
+export type GroupPurpose = 'TRADE' | 'CARTEL' | 'DEFENSE' | 'DIPLOMACY';
+
+export interface GroupProposedDeal {
+  id: string;
+  type: 'GROUP_TARIFF' | 'GROUP_PRICE_DEAL' | 'GROUP_WITHHOLD' | 'GROUP_TRADE_PACT' | 'GROUP_DEFENSE_PACT';
+  title: string;
+  summary: string;
+  tariffPct?: number;
+  commodity?: CommodityId;
+  targetPriceM?: number;
+  withholdPct?: number;
+  relationDelta?: number;
+  accepted?: boolean;
+}
+
+export interface GroupMessage {
+  id: string;
+  senderId: string; // 'PLAYER' country id or member country id
+  senderName: string;
+  senderFlag: string;
+  text: string;
+  timestamp: string;
+  mood?: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  proposedDeal?: GroupProposedDeal;
+  offlineFallback?: boolean;
+}
+
+export interface CountryGroup {
+  id: string;
+  name: string;
+  purpose: GroupPurpose;
+  founderId: string;
+  memberIds: string[];
+  createdTurn: number;
+  sharedTariffPct?: number;
+  messages: GroupMessage[];
 }
 
 export interface MilitaryInventory {
@@ -94,6 +160,8 @@ export interface EconomyState {
   rdPct: number; // 0.5-6% of GDP
   factories: Record<CommodityId, number>; // production capacity units
   demand: Record<CommodityId, number>; // domestic consumption units
+  stockpiles: Record<CommodityId, number>; // hoarded strategic reserves held back from market
+  withholdPct: Record<CommodityId, number>; // % of surplus supply held back (0-80)
 }
 
 export interface Party {
@@ -251,7 +319,7 @@ export interface NewsItem {
   turn: number;
   year: number;
   quarter: number;
-  category: 'ECONOMY' | 'WAR' | 'DIPLOMACY' | 'UN' | 'ELECTION' | 'ARMS' | 'TRADE' | 'RESEARCH' | 'COLONY';
+  category: 'ECONOMY' | 'WAR' | 'DIPLOMACY' | 'UN' | 'ELECTION' | 'ARMS' | 'TRADE' | 'RESEARCH' | 'COLONY' | 'GROUP' | 'MARKET';
   headline: string;
   detail: string;
   countryIds: string[];
@@ -328,8 +396,11 @@ export interface GameState {
   soundEnabled: boolean;
   countries: Record<string, Country>;
   market: MarketState;
+  priceDeals: PriceDeal[];
   tradeRoutes: TradeRoute[];
   tradeRequests: TradeRequest[];
+  salesLedger: SalesRecord[];
+  groups: CountryGroup[];
   relations: Record<string, BilateralRelation>; // key = `${a}__${b}`
   wars: ActiveWar[];
   pendingWarVictory: PendingWarVictory | null;
@@ -345,6 +416,7 @@ export interface GameState {
   difficulty: 'REALISTIC' | 'AGGRESSIVE' | 'DIPLOMATIC';
   score: number;
   scoreHistory: number[];
+  tariffDefault18Applied?: boolean;
 }
 
 export type ActiveTab =
@@ -352,6 +424,7 @@ export type ActiveTab =
   | 'ECONOMY'
   | 'DEFENSE'
   | 'DIPLOMACY'
+  | 'GROUPS'
   | 'UN'
   | 'ELECTION'
   | 'RANKINGS';

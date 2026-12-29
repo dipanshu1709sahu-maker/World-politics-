@@ -3,12 +3,18 @@ import {
   BilateralRelation,
   CommodityId,
   Country,
+  CountryGroup,
   DefenseTechId,
   ElectionState,
   GameState,
+  GroupMessage,
+  GroupProposedDeal,
+  GroupPurpose,
   MarketState,
   NewsItem,
+  PriceDeal,
   ProposedDeal,
+  SalesRecord,
   TradeRequest,
   TradeRoute,
   TreatyType,
@@ -51,7 +57,7 @@ export function getRelation(
   return (
     relations[relKey(a, b)] || {
       score: 0,
-      tariff: 15,
+      tariff: 18,
       treaties: [],
       lastVisitTurn: null,
       visitsCount: 0,
@@ -64,7 +70,12 @@ export function getRelation(
 export function computeGlobalSupplyDemand(
   countries: Record<string, Country>,
   wars: ActiveWar[]
-): { supply: Record<CommodityId, number>; demand: Record<CommodityId, number> } {
+): {
+  supply: Record<CommodityId, number>;
+  rawSupply: Record<CommodityId, number>;
+  withheldSupply: Record<CommodityId, number>;
+  demand: Record<CommodityId, number>;
+} {
   const warCountries = new Set<string>();
   for (const w of wars) {
     warCountries.add(w.attackerId);
@@ -72,35 +83,63 @@ export function computeGlobalSupplyDemand(
   }
 
   const supply = {} as Record<CommodityId, number>;
+  const rawSupply = {} as Record<CommodityId, number>;
+  const withheldSupply = {} as Record<CommodityId, number>;
   const demand = {} as Record<CommodityId, number>;
 
   for (const com of COMMODITIES) {
-    let s = 0;
+    let raw = 0;
+    let withheld = 0;
     let d = 0;
     for (const c of Object.values(countries)) {
       const atWarPenalty = warCountries.has(c.id) && com.id !== 'defense_tech' ? 0.78 : 1;
       const warDemandBoost = warCountries.has(c.id) && (com.id === 'defense_tech' || com.id === 'oil_gas') ? 1.4 : 1;
-      s += (c.economy.factories[com.id] || 0) * atWarPenalty;
-      d += (c.economy.demand[com.id] || 0) * warDemandBoost;
+      const prod = (c.economy.factories[com.id] || 0) * atWarPenalty;
+      const domDem = (c.economy.demand[com.id] || 0) * warDemandBoost;
+      const surplus = Math.max(0, prod - domDem);
+      const holdRatio = clamp((c.economy.withholdPct?.[com.id] || 0) / 100, 0, 0.85);
+      // Nations can hold back surplus (and major producers can also curtail part of supply)
+      const heldUnits = surplus > 0 ? surplus * holdRatio : 0;
+
+      raw += prod;
+      withheld += heldUnits;
+      d += domDem;
     }
-    supply[com.id] = Math.round(s);
+    rawSupply[com.id] = Math.round(raw);
+    withheldSupply[com.id] = Math.round(withheld);
+    supply[com.id] = Math.max(10, Math.round(raw - withheld));
     demand[com.id] = Math.round(d);
   }
 
-  return { supply, demand };
+  return { supply, rawSupply, withheldSupply, demand };
 }
 
-export function computeCommodityPrice(basePrice: number, sup: number, dem: number): number {
+export function computeCommodityPrice(
+  basePrice: number,
+  sup: number,
+  dem: number,
+  priceDeals: PriceDeal[] = [],
+  commodity?: CommodityId
+): number {
   const ratio = dem / Math.max(1, sup);
-  // Stronger elasticity so oversupply visibly drops price and shortage spikes it
-  return Number((basePrice * clamp(Math.pow(ratio, 1.05), 0.35, 2.5)).toFixed(1));
+  let calc = basePrice * clamp(Math.pow(ratio, 1.1), 0.35, 2.8);
+  // Active bilateral or group/cartel price deals pull global rate toward agreed target
+  if (commodity && priceDeals.length > 0) {
+    const active = priceDeals.filter((d) => d.commodity === commodity);
+    if (active.length > 0) {
+      const avgTarget = active.reduce((s, d) => s + d.targetPriceM, 0) / active.length;
+      const weight = clamp(0.35 + active.length * 0.12, 0.35, 0.65);
+      calc = calc * (1 - weight) + avgTarget * weight;
+    }
+  }
+  return Number(clamp(calc, basePrice * 0.35, basePrice * 2.8).toFixed(1));
 }
 
 export function createInitialMarket(
   countries: Record<string, Country>,
   wars: ActiveWar[]
 ): MarketState {
-  const { supply, demand } = computeGlobalSupplyDemand(countries, wars);
+  const { supply, rawSupply, withheldSupply, demand } = computeGlobalSupplyDemand(countries, wars);
   const prices = {} as Record<CommodityId, number>;
   const prevPrices = {} as Record<CommodityId, number>;
   const priceHistory = {} as Record<CommodityId, number[]>;
@@ -117,7 +156,15 @@ export function createInitialMarket(
     ];
   }
 
-  return { prices, prevPrices, globalSupply: supply, globalDemand: demand, priceHistory };
+  return {
+    prices,
+    prevPrices,
+    globalSupply: supply,
+    rawSupply,
+    withheldSupply,
+    globalDemand: demand,
+    priceHistory,
+  };
 }
 
 export function buildTradeRoutes(
@@ -409,6 +456,65 @@ export function createNewGame(
     campaignActionsUsedThisYear: 0,
   };
 
+  const baseSales: SalesRecord[] = tradeRoutes.slice(0, 12).map((r) => ({
+    id: uid('sale'),
+    turn: 1,
+    year: 2026,
+    quarter: 1,
+    sellerId: r.sellerId,
+    buyerId: r.buyerId,
+    category: 'COMMODITY',
+    itemName: COMMODITY_MAP[r.commodity].name,
+    commodity: r.commodity,
+    quantity: r.volume,
+    unitPriceM: market.prices[r.commodity],
+    totalValueB: r.valueB,
+    tariffPct: r.tariffPct,
+  }));
+
+  const initialGroups: CountryGroup[] = [
+    {
+      id: 'grp_brics',
+      name: 'Global South & BRICS Circle',
+      purpose: 'TRADE',
+      founderId: 'IND',
+      memberIds: Array.from(new Set([playerCountryId, 'BRA', 'RUS', 'CHN', 'ZAF', 'ARE'])).filter((id) => Boolean(countries[id])),
+      createdTurn: 1,
+      sharedTariffPct: 18,
+      messages: [
+        {
+          id: uid('gm'),
+          senderId: 'BRA',
+          senderName: countries.BRA?.leaderName || 'Brazil',
+          senderFlag: countries.BRA?.flag || '🇧🇷',
+          text: 'Welcome to our economic group! We can coordinate trade, set fair tariffs, or align supply prices together.',
+          timestamp: '2026 Q1',
+          mood: 'WARM',
+        },
+      ],
+    },
+    {
+      id: 'grp_energy',
+      name: 'Strategic Energy & Tech Forum',
+      purpose: 'CARTEL',
+      founderId: playerCountryId,
+      memberIds: Array.from(new Set([playerCountryId, 'SAU', 'ARE', 'USA', 'JPN'])).filter((id) => Boolean(countries[id])),
+      createdTurn: 1,
+      sharedTariffPct: 18,
+      messages: [
+        {
+          id: uid('gm'),
+          senderId: 'SAU',
+          senderName: countries.SAU?.leaderName || 'Saudi Arabia',
+          senderFlag: countries.SAU?.flag || '🇸🇦',
+          text: 'Supply discipline keeps oil and tech prices healthy. Propose a cartel price deal or withholding quota anytime.',
+          timestamp: '2026 Q1',
+          mood: 'PRAGMATIC',
+        },
+      ],
+    },
+  ];
+
   const baseState: GameState = {
     started: true,
     playerCountryId,
@@ -419,8 +525,11 @@ export function createNewGame(
     soundEnabled: true,
     countries,
     market,
+    priceDeals: [],
     tradeRoutes,
     tradeRequests,
+    salesLedger: baseSales,
+    groups: initialGroups,
     relations,
     wars,
     pendingWarVictory: null,
@@ -436,6 +545,7 @@ export function createNewGame(
     difficulty,
     score: 0,
     scoreHistory: [],
+    tariffDefault18Applied: true,
   };
 
   baseState.score = computeOverallScore(baseState);
@@ -467,7 +577,45 @@ export function loadGame(): GameState | null {
         if (!parsed.countries[id].unlockedTechs) parsed.countries[id].unlockedTechs = getStartingTechs(id);
         if (parsed.countries[id].researchPoints === undefined) parsed.countries[id].researchPoints = 20;
         if (parsed.countries[id].colonyOf === undefined) parsed.countries[id].colonyOf = null;
+        if (!parsed.countries[id].economy.stockpiles) {
+          parsed.countries[id].economy.stockpiles = { ...c.economy.stockpiles };
+        }
+        if (!parsed.countries[id].economy.withholdPct) {
+          parsed.countries[id].economy.withholdPct = { ...c.economy.withholdPct };
+        }
       }
+    }
+    // One-time migration to universal 18% default tariff
+    if (!parsed.tariffDefault18Applied) {
+      for (const c of Object.values(parsed.countries)) {
+        c.economy.tariffRate = 18;
+      }
+      for (const r of Object.values(parsed.relations)) {
+        r.tariff = 18;
+      }
+      parsed.tariffDefault18Applied = true;
+    }
+    if (!parsed.market.rawSupply || !parsed.market.withheldSupply) {
+      const sd = computeGlobalSupplyDemand(parsed.countries, parsed.wars || []);
+      parsed.market.rawSupply = sd.rawSupply;
+      parsed.market.withheldSupply = sd.withheldSupply;
+      parsed.market.globalSupply = sd.supply;
+    }
+    if (!parsed.priceDeals) parsed.priceDeals = [];
+    if (!parsed.salesLedger) parsed.salesLedger = [];
+    if (!parsed.groups || parsed.groups.length === 0) {
+      parsed.groups = [
+        {
+          id: 'grp_brics',
+          name: 'Global South & BRICS Circle',
+          purpose: 'TRADE',
+          founderId: parsed.playerCountryId,
+          memberIds: Array.from(new Set([parsed.playerCountryId, 'BRA', 'RUS', 'CHN', 'ZAF', 'ARE'])).filter((id) => Boolean(parsed.countries[id])),
+          createdTurn: parsed.turn,
+          sharedTariffPct: 18,
+          messages: [],
+        },
+      ];
     }
     if (!parsed.tradeRequests) {
       parsed.tradeRequests = generateIncomingTradeRequests(
@@ -539,6 +687,328 @@ function adjustRelation(
   if (relations[k2]) relations[k2].score = clamp(relations[k2].score + delta, -100, 100);
 }
 
+function recordSale(
+  state: GameState,
+  entry: Omit<SalesRecord, 'id' | 'turn' | 'year' | 'quarter'>
+): void {
+  if (!state.salesLedger) state.salesLedger = [];
+  state.salesLedger.unshift({
+    id: uid('sale'),
+    turn: state.turn,
+    year: state.year,
+    quarter: state.quarter,
+    ...entry,
+  });
+  if (state.salesLedger.length > 200) {
+    state.salesLedger = state.salesLedger.slice(0, 200);
+  }
+}
+
+function refreshMarketSnapshot(state: GameState): void {
+  const { supply, rawSupply, withheldSupply, demand } = computeGlobalSupplyDemand(state.countries, state.wars);
+  state.market.rawSupply = rawSupply;
+  state.market.withheldSupply = withheldSupply;
+  state.market.globalSupply = supply;
+  state.market.globalDemand = demand;
+  for (const com of COMMODITIES) {
+    state.market.prices[com.id] = computeCommodityPrice(
+      com.basePrice,
+      supply[com.id],
+      demand[com.id],
+      state.priceDeals || [],
+      com.id
+    );
+  }
+  state.tradeRoutes = buildTradeRoutes(
+    state.countries,
+    state.market,
+    state.relations,
+    state.tradeRoutes,
+    state.playerCountryId
+  );
+}
+
+// =========================================================================
+// SUPPLY STOCKPILING, CARTEL PRICE DEALS & CUSTOM GROUPS
+// =========================================================================
+
+export function setWithholdPct(
+  state: GameState,
+  commodity: CommodityId,
+  pct: number
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const com = COMMODITY_MAP[commodity];
+  const clamped = clamp(Math.round(pct), 0, 80);
+  p.economy.withholdPct[commodity] = clamped;
+
+  refreshMarketSnapshot(next);
+  const newPrice = next.market.prices[commodity];
+  if (clamped >= 40) {
+    pushNews(
+      next,
+      'MARKET',
+      `${p.name} Holds Back ${clamped}% of ${com.name} Exports`,
+      `Tighter supply lifts global ${com.name} price to $${newPrice}M/unit.`,
+      [p.id]
+    );
+  }
+  return {
+    next,
+    ok: true,
+    msg:
+      clamped > 0
+        ? `Holding back ${clamped}% of ${com.name} surplus. Global rate is now $${newPrice}M/unit.`
+        : `Releasing full ${com.name} surplus to market. Global rate is $${newPrice}M/unit.`,
+  };
+}
+
+export function releaseStockpile(
+  state: GameState,
+  commodity: CommodityId
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const com = COMMODITY_MAP[commodity];
+  const reserve = Math.floor(p.economy.stockpiles[commodity] || 0);
+  if (reserve < 2) {
+    return { next: state, ok: false, msg: `No ${com.name} reserve in stockpile to release yet.` };
+  }
+  const sellUnits = Math.max(2, Math.round(reserve * 0.5));
+  const priceM = next.market.prices[commodity];
+  const revenueB = Number(Math.max(0.8, (sellUnits * priceM) / 1000 * 1.4).toFixed(2));
+  p.economy.stockpiles[commodity] = Math.max(0, reserve - sellUnits);
+  p.economy.treasury = Number((p.economy.treasury + revenueB).toFixed(1));
+  p.economy.withholdPct[commodity] = 0;
+
+  // Release eases price slightly
+  next.market.prices[commodity] = Number(
+    clamp(priceM * 0.92, com.basePrice * 0.35, com.basePrice * 2.8).toFixed(1)
+  );
+  recordSale(next, {
+    sellerId: p.id,
+    buyerId: 'MARKET',
+    category: 'COMMODITY',
+    itemName: `${com.name} (Reserve Release)`,
+    commodity,
+    quantity: sellUnits,
+    unitPriceM: priceM,
+    totalValueB: revenueB,
+    tariffPct: 0,
+  });
+  pushNews(
+    next,
+    'MARKET',
+    `${p.name} Releases ${sellUnits} ${com.name} From Strategic Stockpile`,
+    `Cash earned: +$${revenueB}B. Global rate eased to $${next.market.prices[commodity]}M/unit.`,
+    [p.id]
+  );
+  return {
+    next,
+    ok: true,
+    msg: `Sold ${sellUnits} ${com.name} from reserve (+$${revenueB}B). Global price eased to $${next.market.prices[commodity]}M.`,
+  };
+}
+
+export function proposePriceDeal(
+  state: GameState,
+  partnerId: string,
+  commodity: CommodityId,
+  targetPriceM: number,
+  customLabel?: string
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const partner = next.countries[partnerId];
+  if (!partner || partner.id === p.id) return { next: state, ok: false, msg: 'Select another nation.' };
+  const rel = getRelation(next.relations, p.id, partner.id);
+  if (rel.score < -30) {
+    return { next: state, ok: false, msg: `${partner.name} declined price coordination due to low bond (${rel.score}).` };
+  }
+  const com = COMMODITY_MAP[commodity];
+  const safeTarget = Number(clamp(targetPriceM, com.basePrice * 0.45, com.basePrice * 2.5).toFixed(1));
+  if (!next.priceDeals) next.priceDeals = [];
+  next.priceDeals.unshift({
+    id: uid('pdeal'),
+    commodity,
+    targetPriceM: safeTarget,
+    partyIds: [p.id, partner.id],
+    label: customLabel || `${p.id}–${partner.id} ${com.name} Price Accord`,
+    createdTurn: next.turn,
+    expiresTurn: next.turn + 8,
+  });
+  next.priceDeals = next.priceDeals.slice(0, 14);
+  refreshMarketSnapshot(next);
+  adjustRelation(next.relations, p.id, partner.id, 6);
+
+  pushNews(
+    next,
+    'MARKET',
+    `${p.name} & ${partner.name} Sign ${com.name} Price Deal ($${safeTarget}M)`,
+    `Bilateral pricing accord shifts global market price to $${next.market.prices[commodity]}M/unit for 8 quarters.`,
+    [p.id, partner.id]
+  );
+  return {
+    next,
+    ok: true,
+    msg: `Price deal signed! ${com.name} shifted toward $${safeTarget}M (now $${next.market.prices[commodity]}M/unit).`,
+  };
+}
+
+export function createGroup(
+  state: GameState,
+  name: string,
+  purpose: GroupPurpose,
+  memberIds: string[]
+): { next: GameState; ok: boolean; msg: string; groupId?: string } {
+  const cleanName = name.trim();
+  if (cleanName.length < 2) return { next: state, ok: false, msg: 'Enter a group name (min 2 chars).' };
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const members = Array.from(new Set([p.id, ...memberIds.filter((id) => Boolean(next.countries[id]))]));
+  if (members.length < 2) {
+    return { next: state, ok: false, msg: 'Select at least 1 other country to form a group.' };
+  }
+  const group: CountryGroup = {
+    id: uid('grp'),
+    name: cleanName.slice(0, 48),
+    purpose,
+    founderId: p.id,
+    memberIds: members,
+    createdTurn: next.turn,
+    sharedTariffPct: 18,
+    messages: [
+      {
+        id: uid('gm'),
+        senderId: members[1],
+        senderName: next.countries[members[1]].leaderName,
+        senderFlag: next.countries[members[1]].flag,
+        text: `Glad to join "${cleanName}". Let's coordinate our ${purpose.toLowerCase()} policy, tariffs, or supply pricing here.`,
+        timestamp: `${next.year} Q${next.quarter}`,
+        mood: 'WARM',
+      },
+    ],
+  };
+  if (!next.groups) next.groups = [];
+  next.groups.unshift(group);
+  for (const mId of members) {
+    if (mId !== p.id) adjustRelation(next.relations, p.id, mId, 4);
+  }
+  pushNews(
+    next,
+    'GROUP',
+    `${p.name} Forms New Group: "${group.name}"`,
+    `Founding members: ${members.map((id) => next.countries[id]?.name).join(', ')}.`,
+    members
+  );
+  return { next, ok: true, msg: `Created group "${group.name}" with ${members.length} nations.`, groupId: group.id };
+}
+
+export function updateGroupMembers(
+  state: GameState,
+  groupId: string,
+  memberIds: string[]
+): GameState {
+  const next = cloneState(state);
+  const grp = next.groups.find((g) => g.id === groupId);
+  if (!grp) return state;
+  grp.memberIds = Array.from(new Set([next.playerCountryId, ...memberIds.filter((id) => Boolean(next.countries[id]))]));
+  return next;
+}
+
+export function deleteGroup(state: GameState, groupId: string): GameState {
+  const next = cloneState(state);
+  next.groups = next.groups.filter((g) => g.id !== groupId);
+  return next;
+}
+
+export function appendGroupMessage(state: GameState, groupId: string, msg: GroupMessage): GameState {
+  const next = cloneState(state);
+  const grp = next.groups.find((g) => g.id === groupId);
+  if (!grp) return state;
+  grp.messages.push(msg);
+  if (grp.messages.length > 60) grp.messages = grp.messages.slice(-60);
+  return next;
+}
+
+export function applyGroupDeal(
+  state: GameState,
+  groupId: string,
+  deal: GroupProposedDeal
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const grp = next.groups.find((g) => g.id === groupId);
+  if (!grp) return { next: state, ok: false, msg: 'Group not found.' };
+  const p = next.countries[next.playerCountryId];
+  const others = grp.memberIds.filter((id) => id !== p.id && next.countries[id]);
+
+  if (deal.type === 'GROUP_TARIFF' && deal.tariffPct !== undefined) {
+    const t = clamp(Math.round(deal.tariffPct), 0, 50);
+    grp.sharedTariffPct = t;
+    for (const a of grp.memberIds) {
+      for (const b of grp.memberIds) {
+        if (a === b) continue;
+        const r = next.relations[relKey(a, b)];
+        if (r) r.tariff = t;
+      }
+    }
+    pushNews(next, 'GROUP', `${grp.name} Sets Shared Tariff at ${t}%`, `All ${grp.memberIds.length} member nations adopt a ${t}% internal tariff.`, grp.memberIds);
+  } else if (deal.type === 'GROUP_PRICE_DEAL' && deal.commodity && deal.targetPriceM !== undefined) {
+    const com = COMMODITY_MAP[deal.commodity];
+    const safeTarget = Number(clamp(deal.targetPriceM, com.basePrice * 0.45, com.basePrice * 2.5).toFixed(1));
+    if (!next.priceDeals) next.priceDeals = [];
+    next.priceDeals.unshift({
+      id: uid('pdeal'),
+      commodity: deal.commodity,
+      targetPriceM: safeTarget,
+      partyIds: [...grp.memberIds],
+      label: `${grp.name} ${com.name} Cartel ($${safeTarget}M)`,
+      createdTurn: next.turn,
+      expiresTurn: next.turn + 10,
+    });
+    refreshMarketSnapshot(next);
+    pushNews(next, 'MARKET', `${grp.name} Fixes ${com.name} Target Price at $${safeTarget}M`, `Global rate moved to $${next.market.prices[deal.commodity]}M/unit.`, grp.memberIds);
+  } else if (deal.type === 'GROUP_WITHHOLD' && deal.commodity && deal.withholdPct !== undefined) {
+    const hold = clamp(Math.round(deal.withholdPct), 0, 75);
+    for (const id of grp.memberIds) {
+      const c = next.countries[id];
+      if (c) c.economy.withholdPct[deal.commodity] = hold;
+    }
+    refreshMarketSnapshot(next);
+    pushNews(next, 'MARKET', `${grp.name} Withholds ${hold}% of ${COMMODITY_MAP[deal.commodity].name} Supply`, `Coordinated stockpiling pushes price to $${next.market.prices[deal.commodity]}M/unit.`, grp.memberIds);
+  } else if (deal.type === 'GROUP_TRADE_PACT') {
+    for (const a of grp.memberIds) {
+      for (const b of grp.memberIds) {
+        if (a === b) continue;
+        const r = next.relations[relKey(a, b)];
+        if (r && !r.treaties.includes('TRADE_PACT')) r.treaties.push('TRADE_PACT');
+      }
+    }
+    pushNews(next, 'GROUP', `${grp.name} Signs Group Free-Trade Accord`, `All members deepen commercial cooperation.`, grp.memberIds);
+  } else if (deal.type === 'GROUP_DEFENSE_PACT') {
+    for (const a of grp.memberIds) {
+      for (const b of grp.memberIds) {
+        if (a === b) continue;
+        const r = next.relations[relKey(a, b)];
+        if (r && !r.treaties.includes('DEFENSE_PACT')) r.treaties.push('DEFENSE_PACT');
+      }
+    }
+    pushNews(next, 'GROUP', `${grp.name} Ratifies Mutual Defense Pact`, `Joint deterrence pact binds ${grp.memberIds.length} member nations.`, grp.memberIds);
+  }
+
+  for (const id of others) {
+    adjustRelation(next.relations, p.id, id, deal.relationDelta || 8);
+  }
+  grp.messages = grp.messages.map((m) =>
+    m.proposedDeal?.id === deal.id
+      ? { ...m, proposedDeal: { ...m.proposedDeal, accepted: true } }
+      : m
+  );
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
+  return { next, ok: true, msg: `Ratified group agreement: ${deal.title}` };
+}
+
 // =========================================================================
 // MANUAL TRADE REQUESTS
 // =========================================================================
@@ -591,6 +1061,18 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
   }
 
   req.status = 'ACCEPTED';
+  const relUsed = getRelation(next.relations, p.id, partner.id);
+  recordSale(next, {
+    sellerId: req.kind === 'BUY_FROM_PLAYER' ? p.id : partner.id,
+    buyerId: req.kind === 'BUY_FROM_PLAYER' ? partner.id : p.id,
+    category: 'COMMODITY',
+    itemName: com.name,
+    commodity: req.commodity,
+    quantity: req.quantity,
+    unitPriceM: req.pricePerUnitM,
+    totalValueB: req.totalValueB,
+    tariffPct: relUsed.tariff,
+  });
   adjustRelation(next.relations, p.id, partner.id, 5);
   pushNews(
     next,
@@ -661,6 +1143,17 @@ export function sendManualTradeRequest(
       manualContract: true,
     });
     adjustRelation(next.relations, p.id, partner.id, 4);
+    recordSale(next, {
+      sellerId: p.id,
+      buyerId: partner.id,
+      category: 'COMMODITY',
+      itemName: com.name,
+      commodity,
+      quantity,
+      unitPriceM: priceM,
+      totalValueB,
+      tariffPct: rel.tariff,
+    });
     pushNews(next, 'TRADE', `${p.name} Closes Manual Export Deal with ${partner.name}`, `Sold ${quantity} ${com.name} for $${totalValueB}B.`, [p.id, partner.id]);
     return { next, ok: true, msg: `${partner.name} accepted! Exported ${quantity} ${com.name} (+$${totalValueB}B).` };
   } else {
@@ -689,6 +1182,17 @@ export function sendManualTradeRequest(
       manualContract: true,
     });
     adjustRelation(next.relations, p.id, partner.id, 4);
+    recordSale(next, {
+      sellerId: partner.id,
+      buyerId: p.id,
+      category: 'COMMODITY',
+      itemName: com.name,
+      commodity,
+      quantity,
+      unitPriceM: priceM,
+      totalValueB,
+      tariffPct: rel.tariff,
+    });
     pushNews(next, 'TRADE', `${p.name} Purchases ${com.name} From ${partner.name}`, `Imported ${quantity} units for $${totalValueB}B.`, [p.id, partner.id]);
     return { next, ok: true, msg: `${partner.name} sold you ${quantity} ${com.name} (-$${totalValueB}B).` };
   }
@@ -711,10 +1215,12 @@ export function buildFactory(state: GameState, commodity: CommodityId): { next: 
   p.economy.happiness = clamp(Number((p.economy.happiness + def.jobsPerFactory * 0.8).toFixed(1)), 5, 100);
   p.economy.approval = clamp(Number((p.economy.approval + 0.9).toFixed(1)), 5, 100);
 
-  const { supply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
+  const { supply, rawSupply, withheldSupply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
+  next.market.rawSupply = rawSupply;
+  next.market.withheldSupply = withheldSupply;
   next.market.globalSupply = supply;
   next.market.globalDemand = demand;
-  const newPrice = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity]);
+  const newPrice = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity], next.priceDeals || [], commodity);
   next.market.prices[commodity] = newPrice;
   next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
 
@@ -742,10 +1248,12 @@ export function downsizeFactory(state: GameState, commodity: CommodityId): { nex
   p.economy.factories[commodity] -= 4;
   p.economy.treasury = Number((p.economy.treasury + def.factoryCost * 0.45).toFixed(1));
   p.economy.happiness = clamp(Number((p.economy.happiness - 0.6).toFixed(1)), 5, 100);
-  const { supply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
+  const { supply, rawSupply, withheldSupply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
+  next.market.rawSupply = rawSupply;
+  next.market.withheldSupply = withheldSupply;
   next.market.globalSupply = supply;
   next.market.globalDemand = demand;
-  next.market.prices[commodity] = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity]);
+  next.market.prices[commodity] = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity], next.priceDeals || [], commodity);
   next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
   return { next, ok: true, msg: `Scaled down ${def.name} output to protect prices (+$${(def.factoryCost * 0.45).toFixed(1)}B reclaimed).` };
 }
@@ -859,6 +1367,16 @@ export function buyWeaponsFrom(
     valueB: price,
     isCovertProxy: false,
   });
+  recordSale(next, {
+    sellerId,
+    buyerId: p.id,
+    category: 'ARMS',
+    itemName: spec.name,
+    quantity: spec.batchSize,
+    unitPriceM: Number(((price * 1000) / spec.batchSize).toFixed(1)),
+    totalValueB: price,
+    tariffPct: rel.tariff,
+  });
   pushNews(next, 'ARMS', `${p.name} Signs $${price}B ${spec.name} Deal With ${seller.name}`, `Delivery strengthens ${p.name}'s defense inventory and bilateral bond.`, [p.id, sellerId]);
   return { next, ok: true, msg: `Purchased +${spec.batchSize} ${spec.name} from ${seller.name} ($${price}B).` };
 }
@@ -917,6 +1435,18 @@ export function sellWeaponsTo(
     valueB: isCovertProxy ? 0 : price,
     isCovertProxy,
   });
+  if (!isCovertProxy) {
+    recordSale(next, {
+      sellerId: p.id,
+      buyerId,
+      category: 'ARMS',
+      itemName: spec.name,
+      quantity: spec.batchSize,
+      unitPriceM: Number(((price * 1000) / spec.batchSize).toFixed(1)),
+      totalValueB: price,
+      tariffPct: getRelation(next.relations, p.id, buyerId).tariff,
+    });
+  }
 
   pushNews(
     next,
@@ -1402,6 +1932,16 @@ export function applySignedDeal(state: GameState, deal: ProposedDeal): { next: G
         valueB: Math.abs(cash),
         isCovertProxy: false,
       });
+      recordSale(next, {
+        sellerId: partner.id,
+        buyerId: p.id,
+        category: 'ARMS',
+        itemName: WEAPON_CATALOG[wt].name,
+        quantity: qty,
+        unitPriceM: Number(((Math.abs(cash) * 1000) / Math.max(1, qty)).toFixed(1)),
+        totalValueB: Math.abs(cash),
+        tariffPct: rel.tariff,
+      });
       break;
     }
     case 'ARMS_SELL': {
@@ -1419,6 +1959,16 @@ export function applySignedDeal(state: GameState, deal: ProposedDeal): { next: G
         quantity: qty,
         valueB: Math.abs(cash),
         isCovertProxy: false,
+      });
+      recordSale(next, {
+        sellerId: p.id,
+        buyerId: partner.id,
+        category: 'ARMS',
+        itemName: WEAPON_CATALOG[wt].name,
+        quantity: qty,
+        unitPriceM: Number(((Math.abs(cash) * 1000) / Math.max(1, qty)).toFixed(1)),
+        totalValueB: Math.abs(cash),
+        tariffPct: rel.tariff,
       });
       break;
     }
@@ -1684,31 +2234,87 @@ export function advanceTurn(state: GameState): GameState {
     next.election.campaignActionsUsedThisYear = 0;
   }
 
-  // 1. Update global supply/demand market & prices
-  const { supply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
+  // 1. Prune expired price deals & simulate AI strategic stockpiling (hoarding vs releasing)
+  next.priceDeals = (next.priceDeals || []).filter((d) => d.expiresTurn >= next.turn);
+  for (const c of Object.values(next.countries)) {
+    for (const com of COMMODITIES) {
+      const surp = Math.max(0, (c.economy.factories[com.id] || 0) - (c.economy.demand[com.id] || 0));
+      const holdPct = c.economy.withholdPct?.[com.id] || 0;
+      if (surp > 0 && holdPct > 0) {
+        c.economy.stockpiles[com.id] = Math.min(250, Math.round((c.economy.stockpiles[com.id] || 0) + surp * (holdPct / 100) * 0.35));
+      }
+      // Major AI producers hoard when rates dip low, and release stock when prices spike!
+      if (c.id !== next.playerCountryId && surp >= 12) {
+        const curPrice = next.market.prices[com.id];
+        if (curPrice < com.basePrice * 0.88 && holdPct < 45 && Math.random() < 0.25) {
+          c.economy.withholdPct[com.id] = Math.min(50, holdPct + 15);
+          pushNews(
+            next,
+            'MARKET',
+            `${c.name} Withholds ${com.name} Supply`,
+            `${c.name} stockpiles surplus to lift falling global ${com.name} prices.`,
+            [c.id]
+          );
+        } else if (curPrice > com.basePrice * 1.4 && holdPct > 0 && Math.random() < 0.3) {
+          c.economy.withholdPct[com.id] = Math.max(0, holdPct - 15);
+        }
+      }
+    }
+  }
+
+  // 2. Update global supply/demand market & prices (incorporates withholding & price deals!)
+  const { supply, rawSupply, withheldSupply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
   next.market.prevPrices = { ...next.market.prices };
+  next.market.rawSupply = rawSupply;
+  next.market.withheldSupply = withheldSupply;
   next.market.globalSupply = supply;
   next.market.globalDemand = demand;
 
   for (const com of COMMODITIES) {
-    const targetPrice = computeCommodityPrice(com.basePrice, supply[com.id], demand[com.id]);
+    const targetPrice = computeCommodityPrice(
+      com.basePrice,
+      supply[com.id],
+      demand[com.id],
+      next.priceDeals,
+      com.id
+    );
     const noise = 0.97 + Math.random() * 0.06;
     const smooth = (next.market.prices[com.id] * 0.45 + targetPrice * 0.55) * noise;
-    const pFinal = Number(clamp(smooth, com.basePrice * 0.35, com.basePrice * 2.5).toFixed(1));
+    const pFinal = Number(clamp(smooth, com.basePrice * 0.35, com.basePrice * 2.8).toFixed(1));
     next.market.prices[com.id] = pFinal;
     next.market.priceHistory[com.id].push(pFinal);
     if (next.market.priceHistory[com.id].length > 16) next.market.priceHistory[com.id].shift();
 
     const prev = next.market.prevPrices[com.id];
     if (pFinal < prev * 0.89 && next.turn % 2 === 0) {
-      pushNews(next, 'ECONOMY', `${com.name} Rate Falls on Oversupply`, `Global output (${supply[com.id]}) > demand (${demand[com.id]}). Price dropped to $${pFinal}M/unit.`);
+      pushNews(next, 'ECONOMY', `${com.name} Rate Falls on Surplus`, `Effective supply (${supply[com.id]}) > demand (${demand[com.id]}). Rate dropped to $${pFinal}M/unit.`);
     } else if (pFinal > prev * 1.13) {
-      pushNews(next, 'ECONOMY', `${com.name} Shortage Spikes Price`, `Supply squeeze pushes price up to $${pFinal}M/unit.`);
+      pushNews(
+        next,
+        'MARKET',
+        `${com.name} Price Spikes to $${pFinal}M/unit`,
+        withheldSupply[com.id] > 8
+          ? `${withheldSupply[com.id]} units hoarded/withheld by producers tightened global supply.`
+          : `Demand squeeze lifts global rate.`,
+      );
     }
   }
 
-  // 2. Keep player manual contracts & update AI-to-AI routes
+  // 3. Keep player manual contracts & update AI-to-AI routes + log top sales into Sales Ledger
   next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
+  for (const r of next.tradeRoutes.slice(0, 6)) {
+    recordSale(next, {
+      sellerId: r.sellerId,
+      buyerId: r.buyerId,
+      category: 'COMMODITY',
+      itemName: COMMODITY_MAP[r.commodity].name,
+      commodity: r.commodity,
+      quantity: r.volume,
+      unitPriceM: next.market.prices[r.commodity],
+      totalValueB: r.valueB,
+      tariffPct: r.tariffPct,
+    });
+  }
 
   // Spawn 2–3 new incoming Trade Requests for the player each quarter!
   const activePending = next.tradeRequests.filter((r) => r.status === 'PENDING');

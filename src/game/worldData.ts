@@ -163,7 +163,8 @@ export function computeMilitaryPower(m: Country['military']): number {
   return Math.round(base * readinessMult + nukeBonus);
 }
 
-type SeedCountry = Omit<Country, 'parties' | 'lastGdpHistory' | 'unlockedTechs' | 'researchPoints' | 'colonyOf'> & {
+type SeedCountry = Omit<Country, 'economy' | 'parties' | 'lastGdpHistory' | 'unlockedTechs' | 'researchPoints' | 'colonyOf'> & {
+  economy: Omit<Country['economy'], 'stockpiles' | 'withholdPct'>;
   parties?: Country['parties'];
 };
 
@@ -639,8 +640,36 @@ export function createInitialCountries(): Record<string, Country> {
     } else {
       parties = makeDefaultParties(c.id, 'IND', `${c.name} Ruling Coalition`, 'Opposition Alliance', 'Reform Movement');
     }
+    const stockpiles = {} as Record<CommodityId, number>;
+    const withholdPct = {} as Record<CommodityId, number>;
+    for (const com of COMMODITIES) {
+      stockpiles[com.id] = 0;
+      withholdPct[com.id] = 0;
+    }
+    // Realistic initial strategic stockpiling by major producers
+    if (['SAU', 'RUS', 'USA', 'ARE'].includes(c.id)) {
+      stockpiles.oil_gas = 28;
+      withholdPct.oil_gas = c.id === 'SAU' ? 20 : 10;
+    }
+    if (['TWN', 'USA', 'KOR', 'CHN'].includes(c.id)) {
+      stockpiles.semiconductors = 22;
+      withholdPct.semiconductors = c.id === 'TWN' ? 15 : 8;
+    }
+    if (['IND', 'CHN', 'USA'].includes(c.id)) {
+      stockpiles.pharma = 18;
+    }
+    if (['IND', 'BRA', 'USA', 'UKR'].includes(c.id)) {
+      stockpiles.grain = 20;
+    }
+
     out[c.id] = {
       ...c,
+      economy: {
+        ...c.economy,
+        tariffRate: 18, // Universal 18% default tariff
+        stockpiles,
+        withholdPct,
+      },
       unlockedTechs: getStartingTechs(c.id),
       researchPoints: Math.round(c.economy.rdPct * 16),
       colonyOf: null,
@@ -678,7 +707,7 @@ export function createInitialRelations(countries: Record<string, Country>): Reco
 
       rels[relKey(a, b)] = {
         score: Math.max(-100, Math.min(100, score)),
-        tariff: Math.round((cb.economy.tariffRate + ca.economy.tariffRate) / 2),
+        tariff: 18, // Universal 18% starting tariff for all pairs
         treaties: Array.from(new Set(treaties)),
         lastVisitTurn: null,
         visitsCount: 0,
@@ -693,7 +722,7 @@ export function createInitialRelations(countries: Record<string, Country>): Reco
     b: string,
     score: number,
     treaties: TreatyType[] = [],
-    tariff?: number,
+    _ignoredTariff?: number,
     armsAB = 0
   ) => {
     const ab = rels[relKey(a, b)];
@@ -703,10 +732,9 @@ export function createInitialRelations(countries: Record<string, Country>): Reco
     ba.score = score;
     ab.treaties = Array.from(new Set(treaties));
     ba.treaties = Array.from(new Set(treaties));
-    if (tariff !== undefined) {
-      ab.tariff = tariff;
-      ba.tariff = tariff;
-    }
+    // Default tariff starts universally at 18% and changes only through negotiations/deals!
+    ab.tariff = 18;
+    ba.tariff = 18;
     if (armsAB > 0) ab.armsSoldFromAToB = armsAB;
   };
 

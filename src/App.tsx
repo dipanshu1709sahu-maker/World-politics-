@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Shield,
   Trophy,
+  Users,
   Vote,
   Volume2,
   VolumeX,
@@ -20,6 +21,9 @@ import {
   DefenseTechId,
   DiplomacyMessage,
   GameState,
+  GroupMessage,
+  GroupProposedDeal,
+  GroupPurpose,
   MapLayer,
   ProposedDeal,
   UNResolutionType,
@@ -28,13 +32,17 @@ import {
 import {
   acceptTradeRequest,
   advanceTurn,
+  appendGroupMessage,
+  applyGroupDeal,
   applySignedDeal,
   buildFactory,
   buyWeaponsFrom,
   castUNVote,
   clearSavedGame,
+  createGroup,
   createNewGame,
   declareWar,
+  deleteGroup,
   downsizeFactory,
   executeWarTactic,
   loadGame,
@@ -42,9 +50,11 @@ import {
   performQuickDiplomacy,
   produceWeapons,
   proposePeaceTreaty,
+  proposePriceDeal,
   proposeUNResolution,
   rejectTradeRequest,
   releaseColony,
+  releaseStockpile,
   researchDefenseTech,
   resolveActiveUNVote,
   resolveWarVictory,
@@ -52,8 +62,10 @@ import {
   saveGame,
   sellWeaponsTo,
   sendManualTradeRequest,
+  setWithholdPct,
   triggerProxyConflict,
   uid,
+  updateGroupMembers,
   updatePolicySliders,
 } from './game/simulation';
 import { computeMilitaryPower, relKey } from './game/worldData';
@@ -67,6 +79,7 @@ import { UNPanel } from './components/UNPanel';
 import { ElectionPanel } from './components/ElectionPanel';
 import { RankingsPanel } from './components/RankingsPanel';
 import { StateVisitChat } from './components/StateVisitChat';
+import { GroupsPanel } from './components/GroupsPanel';
 import { GameGuideModal, InfoButton } from './components/InfoButton';
 import { GDPBreakdownModal } from './components/GDPBreakdownModal';
 import { VictoryTermsModal } from './components/VictoryTermsModal';
@@ -372,11 +385,61 @@ export default function App() {
     notify(res.msg, res.ok ? 'ok' : 'err');
   };
 
+  const handleSetWithholdPct = (com: CommodityId, pct: number) => {
+    const res = setWithholdPct(game, com, pct);
+    setGame(res.next);
+    playSfx('click', game.soundEnabled);
+    notify(res.msg, 'ok');
+  };
+
+  const handleReleaseStockpile = (com: CommodityId) => {
+    const res = releaseStockpile(game, com);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
+  const handleProposePriceDeal = (partnerId: string, com: CommodityId, targetPriceM: number) => {
+    const res = proposePriceDeal(game, partnerId, com, targetPriceM);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
+  const handleCreateGroup = (name: string, purpose: GroupPurpose, memberIds: string[]) => {
+    const res = createGroup(game, name, purpose, memberIds);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+    return res.groupId;
+  };
+
+  const handleUpdateGroupMembers = (groupId: string, memberIds: string[]) => {
+    setGame((prev) => (prev ? updateGroupMembers(prev, groupId, memberIds) : prev));
+  };
+
+  const handleDeleteGroup = (groupId: string) => {
+    setGame((prev) => (prev ? deleteGroup(prev, groupId) : prev));
+    notify(isHi ? 'ग्रुप हटा दिया गया।' : 'Group deleted.', 'warn');
+  };
+
+  const handleAppendGroupMsg = (groupId: string, msg: GroupMessage) => {
+    setGame((prev) => (prev ? appendGroupMessage(prev, groupId, msg) : prev));
+  };
+
+  const handleRatifyGroupDeal = (groupId: string, deal: GroupProposedDeal) => {
+    const res = applyGroupDeal(game, groupId, deal);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
   const navItems: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof Globe2; badge?: number }> = [
     { id: 'MAP', label: isHi ? 'नक्शा' : 'World Map', shortLabel: isHi ? 'नक्शा' : 'Map', icon: Globe2 },
     { id: 'ECONOMY', label: isHi ? 'अर्थव्यवस्था' : 'Economy', shortLabel: isHi ? 'अर्थ' : 'Economy', icon: Factory, badge: pendingTrades },
     { id: 'DEFENSE', label: isHi ? 'रक्षा और युद्ध' : 'Defense', shortLabel: isHi ? 'रक्षा' : 'Defense', icon: Shield },
-    { id: 'DIPLOMACY', label: isHi ? 'कूटनीति' : 'Summits', shortLabel: isHi ? 'बातचीत' : 'Summits', icon: MessageSquare },
+    { id: 'DIPLOMACY', label: isHi ? 'कूटनीति' : 'Summits', shortLabel: isHi ? 'बातचीत' : 'Chat', icon: MessageSquare },
+    { id: 'GROUPS', label: isHi ? 'ग्रुप चैट' : 'Groups', shortLabel: isHi ? 'ग्रुप' : 'Groups', icon: Users, badge: game.groups.length },
     { id: 'UN', label: 'UN', shortLabel: 'UN', icon: Landmark },
     { id: 'ELECTION', label: isHi ? 'चुनाव' : 'Elections', shortLabel: isHi ? 'चुनाव' : 'Vote', icon: Vote },
     { id: 'RANKINGS', label: isHi ? 'रैंकिंग' : 'Rankings', shortLabel: isHi ? 'रैंक' : 'Ranks', icon: Trophy },
@@ -569,6 +632,9 @@ export default function App() {
             onAcceptTrade={handleAcceptTrade}
             onRejectTrade={handleRejectTrade}
             onSendManualTrade={handleSendManualTrade}
+            onSetWithholdPct={handleSetWithholdPct}
+            onReleaseStockpile={handleReleaseStockpile}
+            onProposePriceDeal={handleProposePriceDeal}
             onOpenGdpBreakdown={() => setGdpModalOpen(true)}
           />
         )}
@@ -602,6 +668,17 @@ export default function App() {
               embedded
             />
           </div>
+        )}
+
+        {activeTab === 'GROUPS' && (
+          <GroupsPanel
+            state={game}
+            onCreateGroup={handleCreateGroup}
+            onUpdateMembers={handleUpdateGroupMembers}
+            onDeleteGroup={handleDeleteGroup}
+            onAppendMessage={handleAppendGroupMsg}
+            onRatifyDeal={handleRatifyGroupDeal}
+          />
         )}
 
         {activeTab === 'UN' && (
