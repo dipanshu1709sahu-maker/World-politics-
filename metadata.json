@@ -1,0 +1,6 @@
+{
+  "name": "Global Mandate",
+  "description": "A realistic global politics, economy, defense, diplomacy, United Nations, and election strategy simulation game featuring 34 real nations on an interactive 3D Earth globe with live state-visit negotiations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
