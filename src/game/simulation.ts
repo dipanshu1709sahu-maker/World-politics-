@@ -1,14 +1,15 @@
 import {
   ActiveWar,
-  ArmsTransaction,
   BilateralRelation,
   CommodityId,
   Country,
+  DefenseTechId,
   ElectionState,
   GameState,
   MarketState,
   NewsItem,
   ProposedDeal,
+  TradeRequest,
   TradeRoute,
   TreatyType,
   UNResolution,
@@ -25,8 +26,11 @@ import {
   createInitialRelations,
   createInitialResolutions,
   createInitialWars,
+  DEFENSE_TECHS,
+  getStartingTechs,
   relKey,
   WEAPON_CATALOG,
+  WEAPON_REQUIRED_TECH,
 } from './worldData';
 
 const SAVE_KEY = 'global_mandate_save_v1';
@@ -74,8 +78,8 @@ export function computeGlobalSupplyDemand(
     let s = 0;
     let d = 0;
     for (const c of Object.values(countries)) {
-      const atWarPenalty = warCountries.has(c.id) && com.id !== 'defense_tech' ? 0.84 : 1;
-      const warDemandBoost = warCountries.has(c.id) && (com.id === 'defense_tech' || com.id === 'oil_gas') ? 1.35 : 1;
+      const atWarPenalty = warCountries.has(c.id) && com.id !== 'defense_tech' ? 0.78 : 1;
+      const warDemandBoost = warCountries.has(c.id) && (com.id === 'defense_tech' || com.id === 'oil_gas') ? 1.4 : 1;
       s += (c.economy.factories[com.id] || 0) * atWarPenalty;
       d += (c.economy.demand[com.id] || 0) * warDemandBoost;
     }
@@ -84,6 +88,12 @@ export function computeGlobalSupplyDemand(
   }
 
   return { supply, demand };
+}
+
+export function computeCommodityPrice(basePrice: number, sup: number, dem: number): number {
+  const ratio = dem / Math.max(1, sup);
+  // Stronger elasticity so oversupply visibly drops price and shortage spikes it
+  return Number((basePrice * clamp(Math.pow(ratio, 1.05), 0.35, 2.5)).toFixed(1));
 }
 
 export function createInitialMarket(
@@ -96,8 +106,7 @@ export function createInitialMarket(
   const priceHistory = {} as Record<CommodityId, number[]>;
 
   for (const com of COMMODITIES) {
-    const ratio = demand[com.id] / Math.max(1, supply[com.id]);
-    const p = Number((com.basePrice * clamp(Math.pow(ratio, 0.85), 0.45, 2.2)).toFixed(1));
+    const p = computeCommodityPrice(com.basePrice, supply[com.id], demand[com.id]);
     prices[com.id] = p;
     prevPrices[com.id] = com.basePrice;
     priceHistory[com.id] = [
@@ -114,10 +123,20 @@ export function createInitialMarket(
 export function buildTradeRoutes(
   countries: Record<string, Country>,
   market: MarketState,
-  relations: Record<string, BilateralRelation>
+  relations: Record<string, BilateralRelation>,
+  existingRoutes: TradeRoute[] = [],
+  playerCountryId = ''
 ): TradeRoute[] {
-  const routes: TradeRoute[] = [];
-  const ids = Object.keys(countries);
+  // Keep all player-accepted manual trade contracts intact!
+  const manual = existingRoutes.filter((r) => r.manualContract);
+  const routes: TradeRoute[] = manual.map((r) => {
+    const rel = getRelation(relations, r.sellerId, r.buyerId);
+    const val = Number(((r.volume * market.prices[r.commodity]) / 1000 * (1 - rel.tariff * 0.004)).toFixed(2));
+    return { ...r, tariffPct: rel.tariff, valueB: Math.max(0.15, val) };
+  });
+
+  // Auto-simulate ONLY non-player AI-to-AI background routes so world market stays realistic
+  const ids = Object.keys(countries).filter((id) => id !== playerCountryId);
 
   for (const com of COMMODITIES) {
     const exporters = ids
@@ -138,7 +157,7 @@ export function buildTradeRoutes(
 
     const remainingDeficit = new Map(importers.map((i) => [i.id, i.deficit]));
 
-    for (const exp of exporters.slice(0, 10)) {
+    for (const exp of exporters.slice(0, 8)) {
       let rem = exp.surplus;
       const rankedBuyers = importers
         .filter((imp) => imp.id !== exp.id && (remainingDeficit.get(imp.id) || 0) > 1)
@@ -152,14 +171,13 @@ export function buildTradeRoutes(
         .filter((x) => !x.sanctioned)
         .sort((a, b) => b.affinity - a.affinity);
 
-      for (const buyer of rankedBuyers.slice(0, 3)) {
+      for (const buyer of rankedBuyers.slice(0, 2)) {
         if (rem < 2) break;
         const bNeed = remainingDeficit.get(buyer.id) || 0;
         const vol = Math.min(rem, bNeed, Math.max(3, Math.round(exp.surplus * 0.45)));
         if (vol < 2) continue;
         rem -= vol;
         remainingDeficit.set(buyer.id, Math.max(0, bNeed - vol));
-
         const valueB = Number(((vol * market.prices[com.id]) / 1000 * (buyer.pact ? 1.15 : 1) * (1 - buyer.rel.tariff * 0.004)).toFixed(2));
         routes.push({
           id: `${exp.id}_${buyer.id}_${com.id}`,
@@ -178,6 +196,84 @@ export function buildTradeRoutes(
   return routes.sort((a, b) => b.valueB - a.valueB);
 }
 
+export function generateIncomingTradeRequests(
+  countries: Record<string, Country>,
+  market: MarketState,
+  relations: Record<string, BilateralRelation>,
+  playerId: string,
+  turn: number,
+  count = 3
+): TradeRequest[] {
+  const p = countries[playerId];
+  if (!p) return [];
+  const reqs: TradeRequest[] = [];
+  const partners = Object.values(countries).filter(
+    (c) => c.id !== playerId && !getRelation(relations, playerId, c.id).treaties.includes('SANCTIONS')
+  );
+  if (partners.length === 0) return [];
+
+  // 1. Countries asking to BUY commodities where player has surplus stock!
+  const playerSurpluses = COMMODITIES.filter(
+    (com) => (p.economy.factories[com.id] || 0) - (p.economy.demand[com.id] || 0) >= 4
+  );
+  // 2. Countries offering to SELL commodities where player has deficit AND partner has surplus!
+  const playerDeficits = COMMODITIES.filter(
+    (com) => (p.economy.demand[com.id] || 0) - (p.economy.factories[com.id] || 0) >= 3
+  );
+
+  for (let i = 0; i < count; i++) {
+    const wantToBuy = (i % 2 === 0 && playerSurpluses.length > 0) || playerDeficits.length === 0;
+    if (wantToBuy && playerSurpluses.length > 0) {
+      const com = playerSurpluses[Math.floor(Math.random() * playerSurpluses.length)];
+      const buyers = partners
+        .filter((c) => (c.economy.demand[com.id] || 0) > (c.economy.factories[com.id] || 0))
+        .sort(() => Math.random() - 0.5);
+      const partner = buyers[0] || partners[Math.floor(Math.random() * partners.length)];
+      const maxVol = Math.max(3, Math.floor(((p.economy.factories[com.id] || 0) - (p.economy.demand[com.id] || 0)) * 0.45));
+      const qty = clamp(Math.round(3 + Math.random() * Math.min(14, maxVol)), 3, 18);
+      const priceM = Number((market.prices[com.id] * (0.94 + Math.random() * 0.14)).toFixed(1));
+      const totalValueB = Number(((qty * priceM) / 1000 * 1.6).toFixed(2));
+      reqs.push({
+        id: uid('tr'),
+        turn,
+        direction: 'INCOMING',
+        kind: 'BUY_FROM_PLAYER',
+        partnerId: partner.id,
+        commodity: com.id,
+        quantity: qty,
+        pricePerUnitM: priceM,
+        totalValueB: Math.max(0.8, totalValueB),
+        status: 'PENDING',
+        note: `${partner.name} needs ${qty} ${com.unit} of ${com.name}.`,
+      });
+    } else if (playerDeficits.length > 0) {
+      const com = playerDeficits[Math.floor(Math.random() * playerDeficits.length)];
+      const sellers = partners
+        .filter((c) => (c.economy.factories[com.id] || 0) - (c.economy.demand[com.id] || 0) >= 3)
+        .sort(() => Math.random() - 0.5);
+      const partner = sellers[0];
+      if (!partner) continue;
+      const qty = clamp(Math.round(3 + Math.random() * 10), 3, 14);
+      const priceM = Number((market.prices[com.id] * (0.92 + Math.random() * 0.1)).toFixed(1));
+      const totalValueB = Number(((qty * priceM) / 1000 * 1.4).toFixed(2));
+      reqs.push({
+        id: uid('tr'),
+        turn,
+        direction: 'INCOMING',
+        kind: 'SELL_TO_PLAYER',
+        partnerId: partner.id,
+        commodity: com.id,
+        quantity: qty,
+        pricePerUnitM: priceM,
+        totalValueB: Math.max(0.7, totalValueB),
+        status: 'PENDING',
+        note: `${partner.name} offers surplus ${com.name} stock.`,
+      });
+    }
+  }
+  return reqs;
+}
+
 export function computeOverallScore(state: GameState): number {
   const player = state.countries[state.playerCountryId];
   if (!player) return 0;
@@ -185,8 +281,95 @@ export function computeOverallScore(state: GameState): number {
   const milRankScore = Math.min(250, computeMilitaryPower(player.military) / 30);
   const happinessScore = player.economy.happiness * 2;
   const softScore = player.economy.softPower * 2.5;
+  const colonies = Object.values(state.countries).filter((c) => c.colonyOf === player.id).length;
   const unBonus = player.isP5 ? 200 : state.unReformProgress * 1.5;
-  return Math.round(gdpRankScore + milRankScore + happinessScore + softScore + unBonus);
+  return Math.round(gdpRankScore + milRankScore + happinessScore + softScore + unBonus + colonies * 85);
+}
+
+export function getGdpGrowthBreakdown(state: GameState): {
+  factors: Array<{ label: string; labelHi: string; impact: number; detail: string }>;
+  tips: Array<{ title: string; titleHi: string; actionTab: 'ECONOMY' | 'DEFENSE' | 'DIPLOMACY' | 'ELECTION'; actionLabel: string }>;
+} {
+  const p = state.countries[state.playerCountryId];
+  const e = p.economy;
+  const myExports = state.tradeRoutes
+    .filter((r) => r.sellerId === p.id)
+    .reduce((s, r) => s + r.valueB, 0);
+  const atWar = state.wars.some((w) => w.attackerId === p.id || w.defenderId === p.id);
+  const colonies = Object.values(state.countries).filter((c) => c.colonyOf === p.id);
+  const oversupplied = COMMODITIES.filter(
+    (c) => state.market.globalSupply[c.id] > state.market.globalDemand[c.id] * 1.15 && (e.factories[c.id] || 0) > 10
+  );
+
+  const exportBoost = Number(Math.min(4.2, (myExports / Math.max(100, e.gdp)) * 18).toFixed(1));
+  const rdBoost = Number(((e.rdPct - 1.5) * 0.45).toFixed(1));
+  const taxImpact = Number((-(e.taxRate - 22) * 0.09).toFixed(1));
+  const inflationImpact = Number((-(Math.max(0, e.inflation - 3)) * 0.14).toFixed(1));
+  const warImpact = atWar ? -2.2 : 0;
+  const colonyBoost = Number((colonies.length * 0.6).toFixed(1));
+
+  const factors = [
+    { label: 'Export Contracts & Trade', labelHi: 'एक्सपोर्ट और व्यापार समझौते', impact: exportBoost, detail: `$${myExports.toFixed(1)}B quarterly contracts active` },
+    { label: 'R&D & Innovation Spending', labelHi: 'R&D और रिसर्च बजट', impact: rdBoost, detail: `Currently ${e.rdPct.toFixed(1)}% of GDP` },
+    { label: 'Corporate Tax Rate', labelHi: 'टैक्स दर का असर', impact: taxImpact, detail: `Currently ${e.taxRate}% (below 22% speeds growth)` },
+    { label: 'Inflation Pressure', labelHi: 'महंगाई (Inflation) दबाव', impact: inflationImpact, detail: `Currently ${e.inflation.toFixed(1)}%` },
+    { label: 'Active War Disruption', labelHi: 'युद्ध का अर्थव्यवस्था पर असर', impact: warImpact, detail: atWar ? 'Factories & supply chains damaged by active war' : 'No active wars hurting growth' },
+    ...(colonyBoost > 0
+      ? [{ label: 'Colony Tribute & Resources', labelHi: 'कॉलोनी से राजस्व', impact: colonyBoost, detail: `${colonies.length} captured nation(s)` }]
+      : []),
+  ];
+
+  const tips: Array<{ title: string; titleHi: string; actionTab: 'ECONOMY' | 'DEFENSE' | 'DIPLOMACY' | 'ELECTION'; actionLabel: string }> = [];
+  if (state.tradeRequests.some((r) => r.status === 'PENDING')) {
+    tips.push({
+      title: 'Accept incoming Trade Requests to earn immediate export income & GDP boost.',
+      titleHi: 'आए हुए Trade Requests स्वीकार करें ताकि एक्सपोर्ट और GDP तुरंत बढ़े।',
+      actionTab: 'ECONOMY',
+      actionLabel: 'Open Trade Desk',
+    });
+  }
+  if (e.taxRate > 20) {
+    tips.push({
+      title: `Lower Tax Rate (currently ${e.taxRate}%) toward 16–18% to attract private factory investment.`,
+      titleHi: `टैक्स दर (${e.taxRate}%) को घटाकर 16–18% करें ताकि बिज़नेस तेज़ी से बढ़े।`,
+      actionTab: 'ECONOMY',
+      actionLabel: 'Adjust Sliders',
+    });
+  }
+  if (oversupplied.length > 0) {
+    tips.push({
+      title: `Avoid overbuilding ${oversupplied[0].name} (prices falling from surplus). Build Semiconductor/Pharma/Defense factories instead.`,
+      titleHi: `${oversupplied[0].name} ज़्यादा बन रहा है (रेट गिर रहा है)। Semiconductor या Pharma फैक्ट्री लगाएं।`,
+      actionTab: 'ECONOMY',
+      actionLabel: 'Balance Factories',
+    });
+  }
+  if (e.rdPct < 2.8) {
+    tips.push({
+      title: `Raise R&D Budget (${e.rdPct.toFixed(1)}%) to boost both GDP growth and weapon research points.`,
+      titleHi: `R&D बजट बढ़ाएं (${e.rdPct.toFixed(1)}%) — इससे GDP और हथियार रिसर्च दोनों तेज़ होंगे।`,
+      actionTab: 'ECONOMY',
+      actionLabel: 'Boost R&D',
+    });
+  }
+  if (atWar) {
+    tips.push({
+      title: 'End your active war (win or sign ceasefire) to stop the -2.2% wartime GDP drag and army attrition.',
+      titleHi: 'चल रहा युद्ध खत्म करें (जीतें या सीज़फायर करें) ताकि GDP और सेना को नुकसान रुके।',
+      actionTab: 'DEFENSE',
+      actionLabel: 'Open War Room',
+    });
+  }
+  if (tips.length < 3) {
+    tips.push({
+      title: 'Sign Trade Pacts or Joint Factories during State Visit summits with USA, Japan, UAE, or EU.',
+      titleHi: 'USA, Japan, UAE या EU नेताओं के साथ State Visit में Trade Pact और Joint Factory साइन करें।',
+      actionTab: 'DIPLOMACY',
+      actionLabel: 'Visit Leaders',
+    });
+  }
+
+  return { factors, tips };
 }
 
 export function createNewGame(
@@ -195,7 +378,6 @@ export function createNewGame(
   language: 'en' | 'hi' = 'en'
 ): GameState {
   const countries = createInitialCountries();
-  // Mark selected country's ruling party as player
   for (const c of Object.values(countries)) {
     c.parties = c.parties.map((p, idx) => ({
       ...p,
@@ -206,7 +388,8 @@ export function createNewGame(
   const relations = createInitialRelations(countries);
   const wars = createInitialWars();
   const market = createInitialMarket(countries, wars);
-  const tradeRoutes = buildTradeRoutes(countries, market, relations);
+  const tradeRoutes = buildTradeRoutes(countries, market, relations, [], playerCountryId);
+  const tradeRequests = generateIncomingTradeRequests(countries, market, relations, playerCountryId, 1, 4);
   const armsLog = createInitialArmsLog();
   const unResolutions = createInitialResolutions(countries);
   const player = countries[playerCountryId] || countries.IND;
@@ -237,8 +420,10 @@ export function createNewGame(
     countries,
     market,
     tradeRoutes,
+    tradeRequests,
     relations,
     wars,
+    pendingWarVictory: null,
     armsLog,
     unResolutions,
     activeResolutionId: unResolutions[0]?.id ?? null,
@@ -278,14 +463,29 @@ export function loadGame(): GameState | null {
       if (!parsed.countries[id]) {
         parsed.countries[id] = c;
         added = true;
+      } else {
+        if (!parsed.countries[id].unlockedTechs) parsed.countries[id].unlockedTechs = getStartingTechs(id);
+        if (parsed.countries[id].researchPoints === undefined) parsed.countries[id].researchPoints = 20;
+        if (parsed.countries[id].colonyOf === undefined) parsed.countries[id].colonyOf = null;
       }
     }
+    if (!parsed.tradeRequests) {
+      parsed.tradeRequests = generateIncomingTradeRequests(
+        parsed.countries,
+        parsed.market,
+        parsed.relations,
+        parsed.playerCountryId,
+        parsed.turn,
+        3
+      );
+    }
+    if (parsed.pendingWarVictory === undefined) parsed.pendingWarVictory = null;
     if (added) {
       const seedRels = createInitialRelations(parsed.countries);
       for (const [k, r] of Object.entries(seedRels)) {
         if (!parsed.relations[k]) parsed.relations[k] = r;
       }
-      parsed.tradeRoutes = buildTradeRoutes(parsed.countries, parsed.market, parsed.relations);
+      parsed.tradeRoutes = buildTradeRoutes(parsed.countries, parsed.market, parsed.relations, parsed.tradeRoutes, parsed.playerCountryId);
     }
     return parsed;
   } catch {
@@ -318,8 +518,8 @@ function pushNews(
     detail,
     countryIds,
   });
-  if (state.news.length > 48) {
-    state.news = state.news.slice(0, 48);
+  if (state.news.length > 52) {
+    state.news = state.news.slice(0, 52);
   }
 }
 
@@ -340,7 +540,162 @@ function adjustRelation(
 }
 
 // =========================================================================
-// PLAYER ACTIONS
+// MANUAL TRADE REQUESTS
+// =========================================================================
+
+export function acceptTradeRequest(state: GameState, requestId: string): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const req = next.tradeRequests.find((r) => r.id === requestId && r.status === 'PENDING');
+  if (!req) return { next: state, ok: false, msg: 'Trade request not found or already handled.' };
+  const p = next.countries[next.playerCountryId];
+  const partner = next.countries[req.partnerId];
+  if (!partner) return { next: state, ok: false, msg: 'Partner not found.' };
+  const com = COMMODITY_MAP[req.commodity];
+
+  if (req.kind === 'BUY_FROM_PLAYER') {
+    const mySurplus = (p.economy.factories[req.commodity] || 0) - (p.economy.demand[req.commodity] || 0);
+    if (mySurplus < 1) {
+      return { next: state, ok: false, msg: `Not enough ${com.name} surplus to sell. Build more factories first!` };
+    }
+    p.economy.treasury = Number((p.economy.treasury + req.totalValueB).toFixed(1));
+    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - req.totalValueB).toFixed(1)));
+    next.tradeRoutes.unshift({
+      id: uid('contract'),
+      sellerId: p.id,
+      buyerId: partner.id,
+      commodity: req.commodity,
+      volume: req.quantity,
+      valueB: req.totalValueB,
+      tariffPct: getRelation(next.relations, p.id, partner.id).tariff,
+      isPactBoosted: getRelation(next.relations, p.id, partner.id).treaties.includes('TRADE_PACT'),
+      manualContract: true,
+    });
+  } else {
+    if (p.economy.treasury < req.totalValueB) {
+      return { next: state, ok: false, msg: `Need $${req.totalValueB}B in treasury to accept this import.` };
+    }
+    p.economy.treasury = Number((p.economy.treasury - req.totalValueB).toFixed(1));
+    partner.economy.treasury = Number((partner.economy.treasury + req.totalValueB).toFixed(1));
+    p.economy.happiness = clamp(Number((p.economy.happiness + 0.6).toFixed(1)), 5, 100);
+    next.tradeRoutes.unshift({
+      id: uid('contract'),
+      sellerId: partner.id,
+      buyerId: p.id,
+      commodity: req.commodity,
+      volume: req.quantity,
+      valueB: req.totalValueB,
+      tariffPct: getRelation(next.relations, p.id, partner.id).tariff,
+      isPactBoosted: getRelation(next.relations, p.id, partner.id).treaties.includes('TRADE_PACT'),
+      manualContract: true,
+    });
+  }
+
+  req.status = 'ACCEPTED';
+  adjustRelation(next.relations, p.id, partner.id, 5);
+  pushNews(
+    next,
+    'TRADE',
+    req.kind === 'BUY_FROM_PLAYER'
+      ? `${p.name} Exports ${req.quantity} ${com.name} to ${partner.name}`
+      : `${p.name} Imports ${req.quantity} ${com.name} from ${partner.name}`,
+    `Signed bilateral contract worth $${req.totalValueB}B.`,
+    [p.id, partner.id]
+  );
+  return {
+    next,
+    ok: true,
+    msg:
+      req.kind === 'BUY_FROM_PLAYER'
+        ? `Sold ${req.quantity} ${com.name} to ${partner.name} (+$${req.totalValueB}B).`
+        : `Bought ${req.quantity} ${com.name} from ${partner.name} (-$${req.totalValueB}B).`,
+  };
+}
+
+export function rejectTradeRequest(state: GameState, requestId: string): GameState {
+  const next = cloneState(state);
+  const req = next.tradeRequests.find((r) => r.id === requestId && r.status === 'PENDING');
+  if (req) req.status = 'REJECTED';
+  return next;
+}
+
+export function sendManualTradeRequest(
+  state: GameState,
+  partnerId: string,
+  commodity: CommodityId,
+  mode: 'SELL' | 'BUY',
+  quantity: number
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const partner = next.countries[partnerId];
+  if (!partner || partner.id === p.id) return { next: state, ok: false, msg: 'Choose another country.' };
+  const com = COMMODITY_MAP[commodity];
+  const rel = getRelation(next.relations, p.id, partner.id);
+  if (rel.treaties.includes('SANCTIONS')) {
+    return { next: state, ok: false, msg: `Cannot trade with ${partner.name} under active sanctions.` };
+  }
+
+  const priceM = next.market.prices[commodity];
+  const totalValueB = Number(Math.max(0.6, (quantity * priceM) / 1000 * 1.5).toFixed(2));
+
+  if (mode === 'SELL') {
+    const mySurplus = (p.economy.factories[commodity] || 0) - (p.economy.demand[commodity] || 0);
+    if (mySurplus < 2) {
+      return { next: state, ok: false, msg: `You have no surplus ${com.name} to sell (output ${p.economy.factories[commodity]}, domestic use ${p.economy.demand[commodity]}).` };
+    }
+    const acceptChance = 55 + rel.score * 0.5 - rel.tariff * 0.8 + (partner.economy.demand[commodity] > partner.economy.factories[commodity] ? 25 : -20);
+    if (acceptChance < 30) {
+      return { next: state, ok: false, msg: `${partner.name} declined to buy ${com.name} right now (low bond or no demand).` };
+    }
+    p.economy.treasury = Number((p.economy.treasury + totalValueB).toFixed(1));
+    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - totalValueB).toFixed(1)));
+    next.tradeRoutes.unshift({
+      id: uid('contract'),
+      sellerId: p.id,
+      buyerId: partner.id,
+      commodity,
+      volume: quantity,
+      valueB: totalValueB,
+      tariffPct: rel.tariff,
+      isPactBoosted: rel.treaties.includes('TRADE_PACT'),
+      manualContract: true,
+    });
+    adjustRelation(next.relations, p.id, partner.id, 4);
+    pushNews(next, 'TRADE', `${p.name} Closes Manual Export Deal with ${partner.name}`, `Sold ${quantity} ${com.name} for $${totalValueB}B.`, [p.id, partner.id]);
+    return { next, ok: true, msg: `${partner.name} accepted! Exported ${quantity} ${com.name} (+$${totalValueB}B).` };
+  } else {
+    const partnerSurplus = (partner.economy.factories[commodity] || 0) - (partner.economy.demand[commodity] || 0);
+    if (partnerSurplus < 1) {
+      return { next: state, ok: false, msg: `${partner.name} does not have surplus ${com.name} stock to sell.` };
+    }
+    if (p.economy.treasury < totalValueB) {
+      return { next: state, ok: false, msg: `Need $${totalValueB}B in treasury.` };
+    }
+    if (rel.score < -35) {
+      return { next: state, ok: false, msg: `${partner.name} refuses to sell ${com.name} due to hostile relations.` };
+    }
+    p.economy.treasury = Number((p.economy.treasury - totalValueB).toFixed(1));
+    partner.economy.treasury = Number((partner.economy.treasury + totalValueB).toFixed(1));
+    p.economy.happiness = clamp(Number((p.economy.happiness + 0.5).toFixed(1)), 5, 100);
+    next.tradeRoutes.unshift({
+      id: uid('contract'),
+      sellerId: partner.id,
+      buyerId: p.id,
+      commodity,
+      volume: quantity,
+      valueB: totalValueB,
+      tariffPct: rel.tariff,
+      isPactBoosted: rel.treaties.includes('TRADE_PACT'),
+      manualContract: true,
+    });
+    adjustRelation(next.relations, p.id, partner.id, 4);
+    pushNews(next, 'TRADE', `${p.name} Purchases ${com.name} From ${partner.name}`, `Imported ${quantity} units for $${totalValueB}B.`, [p.id, partner.id]);
+    return { next, ok: true, msg: `${partner.name} sold you ${quantity} ${com.name} (-$${totalValueB}B).` };
+  }
+}
+
+// =========================================================================
+// FACTORIES, POLICY & DEFENSE R&D
 // =========================================================================
 
 export function buildFactory(state: GameState, commodity: CommodityId): { next: GameState; ok: boolean; msg: string } {
@@ -356,18 +711,16 @@ export function buildFactory(state: GameState, commodity: CommodityId): { next: 
   p.economy.happiness = clamp(Number((p.economy.happiness + def.jobsPerFactory * 0.8).toFixed(1)), 5, 100);
   p.economy.approval = clamp(Number((p.economy.approval + 0.9).toFixed(1)), 5, 100);
 
-  // Recompute supply/demand price immediately so player sees oversupply effect!
   const { supply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
   next.market.globalSupply = supply;
   next.market.globalDemand = demand;
-  const ratio = demand[commodity] / Math.max(1, supply[commodity]);
-  const newPrice = Number((def.basePrice * clamp(Math.pow(ratio, 0.85), 0.42, 2.3)).toFixed(1));
+  const newPrice = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity]);
   next.market.prices[commodity] = newPrice;
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
 
   const surplusNote =
-    supply[commodity] > demand[commodity] * 1.12
-      ? ` Global surplus pushed ${def.name} price down to $${newPrice}M/unit.`
+    supply[commodity] > demand[commodity] * 1.1
+      ? ` Oversupply pushed ${def.name} rate down to $${newPrice}M/unit.`
       : '';
   pushNews(
     next,
@@ -392,9 +745,8 @@ export function downsizeFactory(state: GameState, commodity: CommodityId): { nex
   const { supply, demand } = computeGlobalSupplyDemand(next.countries, next.wars);
   next.market.globalSupply = supply;
   next.market.globalDemand = demand;
-  const ratio = demand[commodity] / Math.max(1, supply[commodity]);
-  next.market.prices[commodity] = Number((def.basePrice * clamp(Math.pow(ratio, 0.85), 0.42, 2.3)).toFixed(1));
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+  next.market.prices[commodity] = computeCommodityPrice(def.basePrice, supply[commodity], demand[commodity]);
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
   return { next, ok: true, msg: `Scaled down ${def.name} output to protect prices (+$${(def.factoryCost * 0.45).toFixed(1)}B reclaimed).` };
 }
 
@@ -412,9 +764,50 @@ export function updatePolicySliders(
   return next;
 }
 
+export function researchDefenseTech(state: GameState, techId: DefenseTechId): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const def = DEFENSE_TECHS.find((t) => t.id === techId);
+  if (!def) return { next: state, ok: false, msg: 'Unknown defense tech.' };
+  if (p.unlockedTechs.includes(techId)) return { next: state, ok: false, msg: `${def.name} already unlocked.` };
+  if (def.requires && !p.unlockedTechs.includes(def.requires)) {
+    const reqName = DEFENSE_TECHS.find((t) => t.id === def.requires)?.name || def.requires;
+    return { next: state, ok: false, msg: `Research ${reqName} first.` };
+  }
+  if (p.researchPoints < def.rpCost) {
+    return { next: state, ok: false, msg: `Need ${def.rpCost} R&D Points (have ${p.researchPoints}). Raise R&D budget or advance quarters.` };
+  }
+  if (p.economy.treasury < def.moneyCostB) {
+    return { next: state, ok: false, msg: `Need $${def.moneyCostB}B in treasury.` };
+  }
+
+  p.researchPoints -= def.rpCost;
+  p.economy.treasury = Number((p.economy.treasury - def.moneyCostB).toFixed(1));
+  p.unlockedTechs.push(techId);
+  p.military.readiness = clamp(p.military.readiness + 3, 30, 100);
+
+  if (techId === 'STRATEGIC_DETERRENT') {
+    p.military.nukes += 25;
+    p.economy.softPower = clamp(p.economy.softPower - 8, 5, 100);
+    for (const c of Object.values(next.countries)) {
+      if (c.isP5 && c.id !== p.id) adjustRelation(next.relations, p.id, c.id, -15);
+    }
+    pushNews(next, 'RESEARCH', `${p.name} Completes Strategic Nuclear Program!`, `Global powers express concern as ${p.name} unveils 25 warheads.`, [p.id]);
+  } else {
+    pushNews(next, 'RESEARCH', `${p.name} Unlocks ${def.name} Technology`, `Domestic factories can now build advanced ${def.name}.`, [p.id]);
+  }
+
+  return { next, ok: true, msg: `Unlocked ${def.name}! You can now manufacture it domestically.` };
+}
+
 export function produceWeapons(state: GameState, weaponType: WeaponType): { next: GameState; ok: boolean; msg: string } {
   const next = cloneState(state);
   const p = next.countries[next.playerCountryId];
+  const reqTech = WEAPON_REQUIRED_TECH[weaponType];
+  if (!p.unlockedTechs.includes(reqTech)) {
+    const techDef = DEFENSE_TECHS.find((t) => t.id === reqTech);
+    return { next: state, ok: false, msg: `Locked! Research "${techDef?.name}" in the Defense R&D Lab first (or buy from an ally).` };
+  }
   const spec = WEAPON_CATALOG[weaponType];
   const defDiscount = Math.max(0.75, 1 - (p.economy.factories.defense_tech || 0) * 0.005);
   const cost = Number((spec.unitCostB * defDiscount).toFixed(1));
@@ -424,13 +817,7 @@ export function produceWeapons(state: GameState, weaponType: WeaponType): { next
   p.economy.treasury = Number((p.economy.treasury - cost).toFixed(1));
   p.military[weaponType] += spec.batchSize;
   p.military.readiness = clamp(p.military.readiness + 1, 30, 100);
-  pushNews(
-    next,
-    'ARMS',
-    `${p.name} Commissions +${spec.batchSize} ${spec.name}`,
-    `Domestic defense production strengthened readiness at $${cost}B cost.`,
-    [p.id]
-  );
+  pushNews(next, 'ARMS', `${p.name} Commissions +${spec.batchSize} ${spec.name}`, `Domestic defense production strengthened readiness at $${cost}B cost.`, [p.id]);
   return { next, ok: true, msg: `Produced +${spec.batchSize} ${spec.name} ($${cost}B).` };
 }
 
@@ -443,6 +830,10 @@ export function buyWeaponsFrom(
   const p = next.countries[next.playerCountryId];
   const seller = next.countries[sellerId];
   if (!seller || seller.id === p.id) return { next: state, ok: false, msg: 'Invalid supplier.' };
+  const reqTech = WEAPON_REQUIRED_TECH[weaponType];
+  if (!seller.unlockedTechs.includes(reqTech)) {
+    return { next: state, ok: false, msg: `${seller.name} has not researched ${WEAPON_CATALOG[weaponType].name} yet.` };
+  }
   const rel = getRelation(next.relations, p.id, sellerId);
   if (rel.treaties.includes('SANCTIONS') || rel.score < -35) {
     return { next: state, ok: false, msg: `${seller.name} refuses arms sales due to hostile ties/sanctions.` };
@@ -468,13 +859,7 @@ export function buyWeaponsFrom(
     valueB: price,
     isCovertProxy: false,
   });
-  pushNews(
-    next,
-    'ARMS',
-    `${p.name} Signs $${price}B ${spec.name} Deal With ${seller.name}`,
-    `Delivery strengthens ${p.name}'s defense inventory and bilateral bond.`,
-    [p.id, sellerId]
-  );
+  pushNews(next, 'ARMS', `${p.name} Signs $${price}B ${spec.name} Deal With ${seller.name}`, `Delivery strengthens ${p.name}'s defense inventory and bilateral bond.`, [p.id, sellerId]);
   return { next, ok: true, msg: `Purchased +${spec.batchSize} ${spec.name} from ${seller.name} ($${price}B).` };
 }
 
@@ -500,9 +885,8 @@ export function sellWeaponsTo(
   p.military[weaponType] -= spec.batchSize;
   buyer.military[weaponType] += spec.batchSize;
   if (isCovertProxy) {
-    p.economy.treasury = Number((p.economy.treasury - 1.2).toFixed(1)); // covert logistics cost
+    p.economy.treasury = Number((p.economy.treasury - 1.2).toFixed(1));
     p.economy.softPower = clamp(p.economy.softPower - 1.5, 5, 100);
-    // Boost buyer's side if in an active war!
     for (const w of next.wars) {
       if (w.attackerId === buyerId && !w.backersForAttacker.includes(p.id)) {
         w.backersForAttacker.push(p.id);
@@ -593,17 +977,11 @@ export function triggerProxyConflict(
     reason: 'Covertly stoked border & arms rivalry',
   });
 
-  pushNews(
-    next,
-    'WAR',
-    `Proxy Clashes Erupt Between ${a.name} and ${b.name}`,
-    `Analysts suspect foreign arms funding ignited the standoff. Global oil and defense prices react.`,
-    [a.id, b.id, p.id]
-  );
+  pushNews(next, 'WAR', `Proxy Clashes Erupt Between ${a.name} and ${b.name}`, `Analysts suspect foreign arms funding ignited the standoff.`, [a.id, b.id, p.id]);
   return { next, ok: true, msg: `Covert proxy operation triggered conflict between ${a.name} and ${b.name}.` };
 }
 
-export function declareWar(state: GameState, targetId: string, reason = 'Strategic & border dispute'): { next: GameState; ok: boolean; msg: string } {
+export function declareWar(state: GameState, targetId: string, reason = 'Strategic & territorial dispute'): { next: GameState; ok: boolean; msg: string } {
   const next = cloneState(state);
   const p = next.countries[next.playerCountryId];
   const t = next.countries[targetId];
@@ -616,17 +994,14 @@ export function declareWar(state: GameState, targetId: string, reason = 'Strateg
   const rel = getRelation(next.relations, p.id, targetId);
   const brokePact = rel.treaties.includes('NON_AGGRESSION') || rel.treaties.includes('DEFENSE_PACT');
 
-  // Remove peace treaties
   next.relations[relKey(p.id, targetId)].treaties = ['SANCTIONS'];
   next.relations[relKey(targetId, p.id)].treaties = ['SANCTIONS'];
   adjustRelation(next.relations, p.id, targetId, -80);
 
-  // Global backlash for unprovoked war or breaking a pact
   p.economy.softPower = clamp(p.economy.softPower - (brokePact ? 18 : 10), 5, 100);
   p.economy.happiness = clamp(p.economy.happiness - 6, 5, 100);
   p.economy.approval = clamp(p.economy.approval - (brokePact ? 8 : 3), 5, 100);
 
-  // Allies of defender dislike player
   for (const id of Object.keys(next.countries)) {
     if (id === p.id || id === targetId) continue;
     const tr = getRelation(next.relations, id, targetId);
@@ -649,15 +1024,72 @@ export function declareWar(state: GameState, targetId: string, reason = 'Strateg
     reason,
   });
 
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
-  pushNews(
-    next,
-    'WAR',
-    `${p.name} Declares War on ${t.name}`,
-    `${brokePact ? 'International condemnation after breaking a peace pact. ' : ''}Global markets brace for energy and defense spikes.`,
-    [p.id, targetId]
-  );
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
+  pushNews(next, 'WAR', `${p.name} Declares War on ${t.name}`, `${brokePact ? 'International condemnation after breaking a peace pact. ' : ''}Both economies brace for war attrition.`, [p.id, targetId]);
   return { next, ok: true, msg: `War declared against ${t.name}.${brokePact ? ' Soft power dropped sharply for breaking treaty.' : ''}` };
+}
+
+function applyAttritionBetween(
+  war: ActiveWar,
+  att: Country,
+  def: Country,
+  turn: number,
+  scale = 1
+): void {
+  const aPow = computeMilitaryPower(att.military);
+  const dPow = computeMilitaryPower(def.military);
+  const aRatio = clamp(dPow / Math.max(100, aPow), 0.45, 1.8) * scale;
+  const dRatio = clamp(aPow / Math.max(100, dPow), 0.45, 1.8) * scale;
+
+  const attTroopsLost = Math.max(1, Math.round(att.military.troops * 0.015 * aRatio));
+  const attTanksLost = Math.max(0, Math.round(att.military.tanks * 0.025 * aRatio));
+  const attJetsLost = Math.max(0, Math.round(att.military.jets * 0.02 * aRatio));
+  const attNavyLost = Math.max(0, Math.round(att.military.navy * 0.012 * aRatio));
+  const attGdpLostB = Number((att.economy.gdp * 0.008 * aRatio).toFixed(1));
+
+  const defTroopsLost = Math.max(1, Math.round(def.military.troops * 0.015 * dRatio));
+  const defTanksLost = Math.max(0, Math.round(def.military.tanks * 0.025 * dRatio));
+  const defJetsLost = Math.max(0, Math.round(def.military.jets * 0.02 * dRatio));
+  const defNavyLost = Math.max(0, Math.round(def.military.navy * 0.012 * dRatio));
+  const defGdpLostB = Number((def.economy.gdp * 0.008 * dRatio).toFixed(1));
+
+  att.military.troops = Math.max(5, att.military.troops - attTroopsLost);
+  att.military.tanks = Math.max(0, att.military.tanks - attTanksLost);
+  att.military.jets = Math.max(0, att.military.jets - attJetsLost);
+  att.military.navy = Math.max(0, att.military.navy - attNavyLost);
+  att.military.missiles = Math.max(0, att.military.missiles - Math.round(2 * aRatio));
+  att.military.drones = Math.max(0, att.military.drones - Math.round(6 * aRatio));
+  att.economy.gdp = Math.max(20, Math.round(att.economy.gdp - attGdpLostB));
+  att.economy.treasury = Number((att.economy.treasury - Math.max(2, attGdpLostB * 0.35)).toFixed(1));
+  att.economy.inflation = clamp(Number((att.economy.inflation + 0.6).toFixed(1)), 1, 60);
+  att.economy.happiness = clamp(Number((att.economy.happiness - 1.4).toFixed(1)), 5, 100);
+
+  def.military.troops = Math.max(5, def.military.troops - defTroopsLost);
+  def.military.tanks = Math.max(0, def.military.tanks - defTanksLost);
+  def.military.jets = Math.max(0, def.military.jets - defJetsLost);
+  def.military.navy = Math.max(0, def.military.navy - defNavyLost);
+  def.military.missiles = Math.max(0, def.military.missiles - Math.round(2 * dRatio));
+  def.military.drones = Math.max(0, def.military.drones - Math.round(6 * dRatio));
+  def.economy.gdp = Math.max(20, Math.round(def.economy.gdp - defGdpLostB));
+  def.economy.treasury = Number((def.economy.treasury - Math.max(2, defGdpLostB * 0.35)).toFixed(1));
+  def.economy.inflation = clamp(Number((def.economy.inflation + 0.6).toFixed(1)), 1, 60);
+  def.economy.happiness = clamp(Number((def.economy.happiness - 1.4).toFixed(1)), 5, 100);
+
+  war.attackerCasualties += attTroopsLost;
+  war.defenderCasualties += defTroopsLost;
+  war.lastAttrition = {
+    turn,
+    attTroopsLost,
+    attTanksLost,
+    attJetsLost,
+    attNavyLost,
+    attGdpLostB,
+    defTroopsLost,
+    defTanksLost,
+    defJetsLost,
+    defNavyLost,
+    defGdpLostB,
+  };
 }
 
 export function executeWarTactic(
@@ -681,53 +1113,116 @@ export function executeWarTactic(
 
   const myPow = computeMilitaryPower(p.military);
   const enPow = computeMilitaryPower(enemy.military);
-  const adv = clamp((myPow / Math.max(1, enPow)), 0.55, 1.85);
-  let gain = Math.round((7 + Math.random() * 6) * adv);
+  const adv = clamp(myPow / Math.max(1, enPow), 0.55, 1.9);
+  let gain = Math.round((8 + Math.random() * 7) * adv);
 
   if (tactic === 'AIR_STRIKE') {
-    const loss = Math.max(2, Math.round(enemy.military.jets * 0.04));
-    enemy.military.jets = Math.max(0, enemy.military.jets - loss);
-    p.military.jets = Math.max(0, p.military.jets - Math.max(1, Math.round(loss * 0.4)));
+    enemy.military.jets = Math.max(0, enemy.military.jets - Math.max(2, Math.round(enemy.military.jets * 0.05)));
+    p.military.jets = Math.max(0, p.military.jets - Math.max(1, Math.round(p.military.jets * 0.015)));
   } else if (tactic === 'GROUND_OFFENSIVE') {
-    gain += 3;
-    enemy.military.tanks = Math.max(0, enemy.military.tanks - Math.round(enemy.military.tanks * 0.05));
+    gain += 4;
+    enemy.military.tanks = Math.max(0, enemy.military.tanks - Math.round(enemy.military.tanks * 0.06));
+    enemy.military.troops = Math.max(5, enemy.military.troops - Math.round(enemy.military.troops * 0.025));
     p.military.tanks = Math.max(0, p.military.tanks - Math.round(p.military.tanks * 0.03));
-    if (isAttacker) {
-      war.attackerCasualties += 4;
-      war.defenderCasualties += Math.round(5 * adv);
-    } else {
-      war.defenderCasualties += 4;
-      war.attackerCasualties += Math.round(5 * adv);
-    }
   } else if (tactic === 'NAVAL_BLOCKADE') {
-    enemy.economy.gdp = Number((enemy.economy.gdp * 0.985).toFixed(0));
-    enemy.economy.inflation = clamp(enemy.economy.inflation + 1.4, 1, 60);
-    gain -= 2;
+    enemy.economy.gdp = Number((enemy.economy.gdp * 0.975).toFixed(0));
+    enemy.economy.inflation = clamp(enemy.economy.inflation + 1.8, 1, 60);
+    enemy.military.navy = Math.max(0, enemy.military.navy - Math.max(1, Math.round(enemy.military.navy * 0.04)));
   } else if (tactic === 'MISSILE_BARRAGE') {
-    enemy.military.missiles = Math.max(0, enemy.military.missiles - 12);
-    enemy.economy.happiness = clamp(enemy.economy.happiness - 2.5, 5, 100);
+    enemy.military.missiles = Math.max(0, enemy.military.missiles - 14);
+    enemy.economy.happiness = clamp(enemy.economy.happiness - 3, 5, 100);
     p.military.missiles = Math.max(0, p.military.missiles - 6);
   }
 
+  applyAttritionBetween(war, next.countries[war.attackerId], next.countries[war.defenderId], next.turn, 0.7);
   war.warScore = clamp(isAttacker ? war.warScore + gain : war.warScore - gain, -100, 100);
-  p.economy.happiness = clamp(p.economy.happiness - 0.8, 5, 100);
 
-  let outcome = `${tactic.replace('_', ' ')} shifted war momentum by +${gain} points.`;
-  const playerWon = (isAttacker && war.warScore >= 80) || (isDefender && war.warScore <= -80);
+  let outcome = `${tactic.replace('_', ' ')} shifted war momentum by +${gain} points. Both armies & economies took losses.`;
+  const playerWon = (isAttacker && war.warScore >= 75) || (isDefender && war.warScore <= -75);
   if (playerWon) {
-    p.economy.treasury = Number((p.economy.treasury + 65).toFixed(1));
-    p.economy.softPower = clamp(p.economy.softPower + 6, 5, 100);
-    p.economy.approval = clamp(p.economy.approval + 8, 5, 100);
-    enemy.economy.treasury = Math.max(0, Number((enemy.economy.treasury - 45).toFixed(1)));
-    enemy.economy.happiness = clamp(enemy.economy.happiness - 10, 5, 100);
-    next.wars = next.wars.filter((w) => w.id !== war.id);
-    outcome = `Victory! ${enemy.name} capitulated and paid $65B war reparations.`;
-    pushNews(next, 'WAR', `${p.name} Wins War Against ${enemy.name}`, outcome, [p.id, enemyId]);
+    const reparationsB = Math.round(Math.max(55, Math.min(240, enemy.economy.gdp * 0.09)));
+    next.pendingWarVictory = {
+      warId: war.id,
+      defeatedId: enemy.id,
+      reparationsB,
+    };
+    outcome = `Victory over ${enemy.name}! Choose your peace & capture terms.`;
+    pushNews(next, 'WAR', `${p.name} Defeats ${enemy.name}!`, `Peace negotiations open — capture as colony or demand $${reparationsB}B reparations.`, [p.id, enemyId]);
   } else {
-    pushNews(next, 'WAR', `${p.name} Launches ${tactic.replace('_', ' ')}`, `Conflict against ${enemy.name} intensifies (War Score: ${war.warScore}).`, [p.id, enemyId]);
+    pushNews(next, 'WAR', `${p.name} Launches ${tactic.replace('_', ' ')}`, `War against ${enemy.name} intensifies (Score: ${war.warScore}). Heavy attrition reported.`, [p.id, enemyId]);
   }
 
   return { next, ok: true, msg: outcome };
+}
+
+export function resolveWarVictory(
+  state: GameState,
+  choice: 'COLONY' | 'REPARATIONS' | 'FRIENDLY_REGIME'
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const pv = next.pendingWarVictory;
+  if (!pv) return { next: state, ok: false, msg: 'No pending war victory.' };
+  const p = next.countries[next.playerCountryId];
+  const defeated = next.countries[pv.defeatedId];
+  if (!defeated) {
+    next.pendingWarVictory = null;
+    return { next, ok: false, msg: 'Country not found.' };
+  }
+
+  next.wars = next.wars.filter((w) => w.id !== pv.warId);
+  next.pendingWarVictory = null;
+
+  if (choice === 'COLONY') {
+    defeated.colonyOf = p.id;
+    p.economy.approval = clamp(p.economy.approval + 10, 5, 100);
+    p.economy.softPower = clamp(p.economy.softPower - 9, 5, 100);
+    p.economy.treasury = Number((p.economy.treasury + pv.reparationsB * 0.4).toFixed(1));
+    // Priority relation inside empire
+    next.relations[relKey(p.id, defeated.id)].score = 45;
+    next.relations[relKey(defeated.id, p.id)].score = 45;
+    next.relations[relKey(p.id, defeated.id)].tariff = 2;
+    next.relations[relKey(defeated.id, p.id)].tariff = 2;
+    next.relations[relKey(p.id, defeated.id)].treaties = ['TRADE_PACT', 'NON_AGGRESSION', 'DEFENSE_PACT'];
+    next.relations[relKey(defeated.id, p.id)].treaties = ['TRADE_PACT', 'NON_AGGRESSION', 'DEFENSE_PACT'];
+    // Slight global unease
+    for (const c of Object.values(next.countries)) {
+      if (c.id !== p.id && c.id !== defeated.id && c.isP5) adjustRelation(next.relations, p.id, c.id, -8);
+    }
+    pushNews(next, 'COLONY', `${p.name} Captures ${defeated.name} as a Colony!`, `${defeated.name} now pays quarterly tribute and grants priority trade access.`, [p.id, defeated.id]);
+    return { next, ok: true, msg: `${defeated.name} captured as your Colony! You now collect quarterly tribute.` };
+  }
+
+  if (choice === 'REPARATIONS') {
+    p.economy.treasury = Number((p.economy.treasury + pv.reparationsB).toFixed(1));
+    defeated.economy.treasury = Math.max(0, Number((defeated.economy.treasury - pv.reparationsB * 0.7).toFixed(1)));
+    defeated.military.readiness = Math.max(35, defeated.military.readiness - 20);
+    p.economy.approval = clamp(p.economy.approval + 7, 5, 100);
+    pushNews(next, 'WAR', `${defeated.name} Pays $${pv.reparationsB}B Reparations to ${p.name}`, `War ends with heavy financial settlement.`, [p.id, defeated.id]);
+    return { next, ok: true, msg: `Collected $${pv.reparationsB}B war reparations from ${defeated.name}.` };
+  }
+
+  // FRIENDLY_REGIME
+  p.economy.softPower = clamp(p.economy.softPower + 8, 5, 100);
+  p.economy.happiness = clamp(p.economy.happiness + 4, 5, 100);
+  next.relations[relKey(p.id, defeated.id)].score = 70;
+  next.relations[relKey(defeated.id, p.id)].score = 70;
+  next.relations[relKey(p.id, defeated.id)].treaties = ['TRADE_PACT', 'NON_AGGRESSION'];
+  next.relations[relKey(defeated.id, p.id)].treaties = ['TRADE_PACT', 'NON_AGGRESSION'];
+  pushNews(next, 'DIPLOMACY', `${p.name} Restores Friendly Government in ${defeated.name}`, `International praise boosts ${p.name}'s soft power.`, [p.id, defeated.id]);
+  return { next, ok: true, msg: `Installed friendly government in ${defeated.name} (+8 Soft Power, +70 Bond).` };
+}
+
+export function releaseColony(state: GameState, colonyId: string): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const col = next.countries[colonyId];
+  if (!col || col.colonyOf !== p.id) return { next: state, ok: false, msg: 'Not your colony.' };
+  col.colonyOf = null;
+  p.economy.softPower = clamp(p.economy.softPower + 10, 5, 100);
+  p.economy.happiness = clamp(p.economy.happiness + 3, 5, 100);
+  adjustRelation(next.relations, p.id, colonyId, 25);
+  pushNews(next, 'COLONY', `${p.name} Grants Full Sovereignty to ${col.name}`, `Peaceful decolonization raises global soft power.`, [p.id, colonyId]);
+  return { next, ok: true, msg: `Released ${col.name} (+10 Soft Power, +3 Happiness).` };
 }
 
 export function proposePeaceTreaty(state: GameState, warId: string): { next: GameState; ok: boolean; msg: string } {
@@ -751,7 +1246,7 @@ export function proposePeaceTreaty(state: GameState, warId: string): { next: Gam
   p.economy.happiness = clamp(p.economy.happiness + 4, 5, 100);
   p.economy.softPower = clamp(p.economy.softPower + 5, 5, 100);
   other.economy.happiness = clamp(other.economy.happiness + 4, 5, 100);
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
   pushNews(next, 'DIPLOMACY', `Ceasefire & Peace Treaty Signed: ${p.name} and ${other.name}`, `War ends with a formal non-aggression accord; markets stabilize.`, [p.id, otherId]);
   return { next, ok: true, msg: `Peace treaty signed with ${other.name}.` };
 }
@@ -787,7 +1282,7 @@ export function performQuickDiplomacy(
       rev.tariff = Math.max(4, rev.tariff - 5);
       adjustRelation(next.relations, p.id, targetId, 12);
       p.economy.softPower = clamp(p.economy.softPower + 1.5, 5, 100);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
       pushNews(next, 'DIPLOMACY', `${p.name} & ${t.name} Sign Bilateral Trade Pact`, `Mutual tariffs reduced to ${rel.tariff}%.`, [p.id, targetId]);
       return { next, ok: true, msg: `Trade Pact signed with ${t.name} (tariff now ${rel.tariff}%).` };
     }
@@ -812,14 +1307,13 @@ export function performQuickDiplomacy(
       rmTreaty('TRADE_PACT');
       adjustRelation(next.relations, p.id, targetId, -35);
       t.economy.inflation = clamp(t.economy.inflation + 1.5, 1, 60);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+      next.tradeRoutes = next.tradeRoutes.filter((r) => !(r.sellerId === p.id && r.buyerId === targetId) && !(r.sellerId === targetId && r.buyerId === p.id));
       pushNews(next, 'DIPLOMACY', `${p.name} Imposes Economic Sanctions on ${t.name}`, `Direct trade corridors suspended pending diplomatic resolution.`, [p.id, targetId]);
       return { next, ok: true, msg: `Sanctions imposed on ${t.name}.` };
     }
     case 'LIFT_SANCTIONS': {
       rmTreaty('SANCTIONS');
       adjustRelation(next.relations, p.id, targetId, 20);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
       return { next, ok: true, msg: `Sanctions lifted on ${t.name}.` };
     }
     case 'AID': {
@@ -835,14 +1329,12 @@ export function performQuickDiplomacy(
       rel.tariff = Math.max(0, rel.tariff - 5);
       rev.tariff = Math.max(0, rev.tariff - 3);
       adjustRelation(next.relations, p.id, targetId, 7);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
       return { next, ok: true, msg: `Lowered bilateral tariff with ${t.name} to ${rel.tariff}%.` };
     }
     case 'TARIFF_UP': {
       rel.tariff = Math.min(50, rel.tariff + 6);
       rev.tariff = Math.min(50, rev.tariff + 4);
       adjustRelation(next.relations, p.id, targetId, -10);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
       return { next, ok: true, msg: `Raised bilateral tariff on ${t.name} to ${rel.tariff}% (relation -10).` };
     }
   }
@@ -955,7 +1447,6 @@ export function applySignedDeal(state: GameState, deal: ProposedDeal): { next: G
       break;
   }
 
-  // Mark deal accepted inside visitSession
   const sess = next.visitSessions[partner.id];
   if (sess) {
     sess.messages = sess.messages.map((m) =>
@@ -965,8 +1456,8 @@ export function applySignedDeal(state: GameState, deal: ProposedDeal): { next: G
     );
   }
 
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
-  pushNews(next, 'DIPLOMACY', `Summit Accord Signed: ${deal.title}`, `${p.name} and ${partner.name} ratified their live diplomatic agreement.`, [p.id, partner.id]);
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
+  pushNews(next, 'DIPLOMACY', `Summit Accord Signed: ${deal.title}`, `${p.name} and ${partner.name} ratified their agreement.`, [p.id, partner.id]);
   return { next, ok: true, msg: `Ratified: ${deal.title}` };
 }
 
@@ -1088,12 +1579,12 @@ export function resolveActiveUNVote(state: GameState): { next: GameState; ok: bo
     return { next, ok: true, msg: `Vetoed by ${next.countries[vetoingP5].name}. Keep lobbying P5 leaders!` };
   }
 
-  if (yesCount > noCount && yesCount >= 10) {
+  if (yesCount > noCount && yesCount >= 12) {
     res.status = 'PASSED';
     next.activeResolutionId = null;
     if (res.type === 'TARIFF_CUT') {
       for (const rel of Object.values(next.relations)) rel.tariff = Math.max(0, rel.tariff - 4);
-      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+      next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
     } else if (res.type === 'CEASEFIRE' && next.wars.length > 0) {
       const ended = next.wars.pop();
       if (ended) pushNews(next, 'DIPLOMACY', `UN Ceasefire Halts ${next.countries[ended.attackerId].name}–${next.countries[ended.defenderId].name} War`, 'Peacekeeping corridor deployed.', [ended.attackerId, ended.defenderId]);
@@ -1155,7 +1646,6 @@ export function runCampaignAction(
   p.economy.softPower = clamp(Number((p.economy.softPower + softBoost).toFixed(1)), 5, 100);
   next.election.campaignActionsUsedThisYear += 1;
 
-  // Immediately shift player party share slightly
   next.election.parties = next.election.parties.map((pt) =>
     pt.isPlayer ? { ...pt, support: clamp(Number((pt.support + appBoost * 0.7).toFixed(1)), 8, 72) } : pt
   );
@@ -1201,26 +1691,39 @@ export function advanceTurn(state: GameState): GameState {
   next.market.globalDemand = demand;
 
   for (const com of COMMODITIES) {
-    const ratio = demand[com.id] / Math.max(1, supply[com.id]);
-    const targetPrice = com.basePrice * clamp(Math.pow(ratio, 0.9), 0.42, 2.35);
+    const targetPrice = computeCommodityPrice(com.basePrice, supply[com.id], demand[com.id]);
     const noise = 0.97 + Math.random() * 0.06;
-    const smooth = (next.market.prices[com.id] * 0.5 + targetPrice * 0.5) * noise;
-    const pFinal = Number(clamp(smooth, com.basePrice * 0.4, com.basePrice * 2.4).toFixed(1));
+    const smooth = (next.market.prices[com.id] * 0.45 + targetPrice * 0.55) * noise;
+    const pFinal = Number(clamp(smooth, com.basePrice * 0.35, com.basePrice * 2.5).toFixed(1));
     next.market.prices[com.id] = pFinal;
     next.market.priceHistory[com.id].push(pFinal);
     if (next.market.priceHistory[com.id].length > 16) next.market.priceHistory[com.id].shift();
 
-    // Crash alert if oversupplied
     const prev = next.market.prevPrices[com.id];
-    if (pFinal < prev * 0.88 && next.turn % 2 === 0) {
-      pushNews(next, 'ECONOMY', `${com.name} Prices Slide on Oversupply`, `Global output (${supply[com.id]}) outpaces demand (${demand[com.id]}). Price dropped to $${pFinal}M/unit.`);
-    } else if (pFinal > prev * 1.14) {
-      pushNews(next, 'ECONOMY', `${com.name} Shortage Spikes Global Prices`, `Supply squeeze pushes price up to $${pFinal}M/unit.`);
+    if (pFinal < prev * 0.89 && next.turn % 2 === 0) {
+      pushNews(next, 'ECONOMY', `${com.name} Rate Falls on Oversupply`, `Global output (${supply[com.id]}) > demand (${demand[com.id]}). Price dropped to $${pFinal}M/unit.`);
+    } else if (pFinal > prev * 1.13) {
+      pushNews(next, 'ECONOMY', `${com.name} Shortage Spikes Price`, `Supply squeeze pushes price up to $${pFinal}M/unit.`);
     }
   }
 
-  // 2. Rebuild dynamic trade routes
-  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations);
+  // 2. Keep player manual contracts & update AI-to-AI routes
+  next.tradeRoutes = buildTradeRoutes(next.countries, next.market, next.relations, next.tradeRoutes, next.playerCountryId);
+
+  // Spawn 2–3 new incoming Trade Requests for the player each quarter!
+  const activePending = next.tradeRequests.filter((r) => r.status === 'PENDING');
+  if (activePending.length < 5) {
+    const freshReqs = generateIncomingTradeRequests(
+      next.countries,
+      next.market,
+      next.relations,
+      next.playerCountryId,
+      next.turn,
+      2
+    );
+    next.tradeRequests = [...freshReqs, ...next.tradeRequests].slice(0, 20);
+  }
+
   const exportsByCountry: Record<string, number> = {};
   const tariffRevByCountry: Record<string, number> = {};
   for (const r of next.tradeRoutes) {
@@ -1228,7 +1731,7 @@ export function advanceTurn(state: GameState): GameState {
     tariffRevByCountry[r.buyerId] = (tariffRevByCountry[r.buyerId] || 0) + r.valueB * (r.tariffPct / 100);
   }
 
-  // 3. Simulate every country's economy, happiness, soft power
+  // 3. Simulate every country's economy, R&D points, happiness, soft power
   const warSet = new Set<string>();
   for (const w of next.wars) {
     warSet.add(w.attackerId);
@@ -1244,47 +1747,52 @@ export function advanceTurn(state: GameState): GameState {
     const rdQ = (e.gdp * 0.25) * (e.rdPct / 100);
     const defQ = (e.gdp * 0.25) * (c.military.defenseBudgetPct / 100);
 
-    // Net treasury delta scaled for playable pacing
-    const netQ = (taxQ + tarQ + expQ * 0.45) - (welfareQ + rdQ + defQ) * 0.88 - (warSet.has(c.id) ? e.gdp * 0.008 : 0);
+    // Earn Research Points each quarter based on R&D budget!
+    c.researchPoints += Math.max(4, Math.round(e.rdPct * 6));
+
+    // Colony tribute flow (1.2% of colony GDP per quarter to overlord!)
+    let colonyIncome = 0;
+    for (const other of Object.values(next.countries)) {
+      if (other.colonyOf === c.id) {
+        const trib = Math.max(1.5, Number((other.economy.gdp * 0.008).toFixed(1)));
+        colonyIncome += trib;
+        other.economy.treasury = Math.max(0, Number((other.economy.treasury - trib * 0.5).toFixed(1)));
+      }
+    }
+
+    const netQ = (taxQ + tarQ + expQ * 0.45 + colonyIncome) - (welfareQ + rdQ + defQ) * 0.88;
     e.treasury = Number(Math.max(-200, e.treasury + netQ * 0.22).toFixed(1));
 
-    // GDP growth responds to exports, R&D, inflation, taxes, war
-    const growthDelta = (expQ / Math.max(100, e.gdp)) * 8 + (e.rdPct - 1.5) * 0.25 - (e.taxRate - 22) * 0.06 - (warSet.has(c.id) ? 1.4 : 0);
-    e.gdpGrowth = Number(clamp(e.gdpGrowth * 0.72 + (1.8 + growthDelta) * 0.28, -5.5, 11.5).toFixed(1));
+    const growthDelta = (expQ / Math.max(100, e.gdp)) * 11 + (e.rdPct - 1.5) * 0.32 - (e.taxRate - 22) * 0.07 - (warSet.has(c.id) ? 2.2 : 0);
+    e.gdpGrowth = Number(clamp(e.gdpGrowth * 0.72 + (1.8 + growthDelta) * 0.28, -6.5, 12.0).toFixed(1));
     e.gdp = Number(Math.max(20, e.gdp * (1 + e.gdpGrowth / 400)).toFixed(0));
     c.lastGdpHistory.push(e.gdp);
     if (c.lastGdpHistory.length > 10) c.lastGdpHistory.shift();
 
-    // Inflation
-    e.inflation = Number(clamp(e.inflation + (e.tariffRate > 22 ? 0.35 : -0.1) + (warSet.has(c.id) ? 0.7 : -0.08), 1.0, 48).toFixed(1));
+    e.inflation = Number(clamp(e.inflation + (e.tariffRate > 22 ? 0.35 : -0.1) + (warSet.has(c.id) ? 0.75 : -0.08), 1.0, 50).toFixed(1));
 
-    // Happiness Index
     const hapTarget =
       50 +
       e.gdpGrowth * 3.1 +
       (e.welfarePct - 5) * 2.2 -
       e.inflation * 0.65 -
       (e.taxRate - 22) * 0.35 -
-      (warSet.has(c.id) ? 9 : 0) +
+      (warSet.has(c.id) ? 10 : 0) +
       (e.softPower - 50) * 0.14;
     e.happiness = Number(clamp(e.happiness * 0.82 + hapTarget * 0.18, 12, 98).toFixed(1));
 
-    // Soft Power drifts toward R&D, welfare, peace, GDP scale
     const spTarget = 40 + (c.isP5 ? 16 : 0) + e.rdPct * 4.5 + Math.log10(Math.max(10, e.gdp)) * 8 - (warSet.has(c.id) ? 10 : 0);
     e.softPower = Number(clamp(e.softPower * 0.9 + spTarget * 0.1, 10, 99).toFixed(1));
 
-    // Approval tracks Happiness + Growth + Soft power
     const appTarget = e.happiness * 0.65 + e.gdpGrowth * 3.4 + (warSet.has(c.id) ? -4 : 3) + (e.softPower - 50) * 0.2;
     e.approval = Number(clamp(e.approval * 0.8 + appTarget * 0.2, 8, 95).toFixed(1));
 
-    // AI slight domestic expansion
     if (c.id !== next.playerCountryId && e.treasury > 65 && Math.random() < 0.28) {
       const randCom = COMMODITIES[Math.floor(Math.random() * COMMODITIES.length)].id;
       e.factories[randCom] += 2;
       e.treasury -= COMMODITY_MAP[randCom].factoryCost * 0.5;
     }
 
-    // Natural slight demand growth each quarter
     if (next.quarter === 1) {
       for (const com of COMMODITIES) {
         e.demand[com.id] = Number((e.demand[com.id] * (1 + Math.max(0.005, e.gdpGrowth / 220))).toFixed(1));
@@ -1292,58 +1800,37 @@ export function advanceTurn(state: GameState): GameState {
     }
   }
 
-  // 4. Active wars progress + Proxy superpowers arms trade
+  // 4. REAL WAR ATTRITION (Army, Tanks, Jets, Navy, Missiles, Drones, GDP!)
   for (let i = next.wars.length - 1; i >= 0; i--) {
     const w = next.wars[i];
     const att = next.countries[w.attackerId];
     const def = next.countries[w.defenderId];
     if (!att || !def) continue;
 
+    applyAttritionBetween(w, att, def, next.turn, 1.0);
+
     const aPow = computeMilitaryPower(att.military) + w.backersForAttacker.length * 110;
     const dPow = computeMilitaryPower(def.military) + w.backersForDefender.length * 110;
     const shift = clamp(((aPow - dPow) / Math.max(100, (aPow + dPow) * 0.25)) * 7 + (Math.random() * 8 - 4), -12, 12);
     w.warScore = Number(clamp(w.warScore + shift, -100, 100).toFixed(0));
-    w.attackerCasualties += Math.max(1, Math.round(1 + Math.random() * 3));
-    w.defenderCasualties += Math.max(1, Math.round(1 + Math.random() * 3));
 
     if (Math.abs(w.warScore) >= 92 && w.attackerId !== next.playerCountryId && w.defenderId !== next.playerCountryId) {
       const winner = w.warScore > 0 ? att : def;
       const loser = w.warScore > 0 ? def : att;
-      pushNews(next, 'WAR', `${winner.name} Prevails Over ${loser.name}`, `War concludes after intense fighting; reconstruction begins.`, [winner.id, loser.id]);
+      pushNews(next, 'WAR', `${winner.name} Prevails Over ${loser.name}`, `War concludes after heavy losses to both armies & economies.`, [winner.id, loser.id]);
       next.wars.splice(i, 1);
+    } else if (w.lastAttrition) {
+      pushNews(
+        next,
+        'WAR',
+        `War Attrition: ${att.name} vs ${def.name}`,
+        `${att.id}: -${w.lastAttrition.attTroopsLost}k troops, -${w.lastAttrition.attTanksLost} tanks, -$${w.lastAttrition.attGdpLostB}B GDP · ${def.id}: -${w.lastAttrition.defTroopsLost}k troops, -${w.lastAttrition.defTanksLost} tanks, -$${w.lastAttrition.defGdpLostB}B GDP.`,
+        [att.id, def.id]
+      );
     }
   }
 
-  // AI superpowers occasionally sell weapons (keeping arms log dynamic!)
-  if (Math.random() < 0.55) {
-    const exporters = ['USA', 'RUS', 'FRA', 'CHN', 'ISR', 'KOR', 'TUR'];
-    const buyers = ['SAU', 'ARE', 'EGY', 'IDN', 'VNM', 'UKR', 'PAK', 'POL', 'BRA', 'JPN'].filter((id) => next.countries[id]);
-    const sellerId = exporters[Math.floor(Math.random() * exporters.length)];
-    const buyerId = buyers[Math.floor(Math.random() * buyers.length)];
-    if (sellerId !== buyerId && sellerId !== next.playerCountryId && buyerId !== next.playerCountryId) {
-      const rel = getRelation(next.relations, sellerId, buyerId);
-      if (rel.score > 15 && !rel.treaties.includes('SANCTIONS')) {
-        const wTypes: WeaponType[] = ['drones', 'missiles', 'jets', 'tanks'];
-        const wt = wTypes[Math.floor(Math.random() * wTypes.length)];
-        const spec = WEAPON_CATALOG[wt];
-        next.countries[buyerId].military[wt] += Math.round(spec.batchSize * 0.5);
-        next.countries[sellerId].economy.treasury += Number((spec.unitCostB * 0.6).toFixed(1));
-        next.armsLog.unshift({
-          id: uid('arm'),
-          turn: next.turn,
-          sellerId,
-          buyerId,
-          weaponType: wt,
-          quantity: Math.round(spec.batchSize * 0.5),
-          valueB: Number((spec.unitCostB * 0.6).toFixed(1)),
-          isCovertProxy: next.wars.some((w) => w.attackerId === buyerId || w.defenderId === buyerId),
-        });
-        if (next.armsLog.length > 35) next.armsLog = next.armsLog.slice(0, 35);
-      }
-    }
-  }
-
-  // 5. Update Election Polling & Resolve Scheduled Elections
+  // 5. Elections
   const player = next.countries[next.playerCountryId];
   const pollTarget = clamp(player.economy.approval * 0.78 + (Math.random() * 4 - 2), 18, 70);
   next.election.parties = next.election.parties.map((pt, idx) => {
@@ -1362,7 +1849,7 @@ export function advanceTurn(state: GameState): GameState {
       next.election.lastResultSummary = `${next.year} Election Victory: Won ${winner.support.toFixed(1)}% mandate.`;
       player.economy.happiness = clamp(player.economy.happiness + 4, 5, 100);
       player.economy.softPower = clamp(player.economy.softPower + 3, 5, 100);
-      pushNews(next, 'ELECTION', `${player.leaderName} Wins ${next.year} General Election!`, `Ruling coalition secured ${winner.support.toFixed(1)}% of votes for a fresh 4-year mandate.`, [player.id]);
+      pushNews(next, 'ELECTION', `${player.leaderName} Wins ${next.year} General Election!`, `Ruling coalition secured ${winner.support.toFixed(1)}% of votes.`, [player.id]);
     } else {
       next.election.lastResultSummary = `${next.year} Election Defeat: ${winner.name} won ${winner.support.toFixed(1)}%.`;
       next.victory = {
@@ -1375,7 +1862,7 @@ export function advanceTurn(state: GameState): GameState {
     }
   }
 
-  // 6. Auto-spawn a fresh UN resolution occasionally if none active
+  // 6. Auto UN resolution
   if (!next.activeResolutionId && next.turn % 4 === 0) {
     const pool: UNResolutionType[] = ['TARIFF_CUT', 'CLIMATE_INDUSTRY', 'CEASEFIRE', 'NUCLEAR_FREEZE'];
     const pick = pool[Math.floor(Math.random() * pool.length)];
@@ -1405,7 +1892,7 @@ export function advanceTurn(state: GameState): GameState {
     next.activeResolutionId = autoRes.id;
   }
 
-  // 7. Compute global score & check victory / default
+  // 7. Score & Victory
   next.score = computeOverallScore(next);
   next.scoreHistory.push(next.score);
   if (next.scoreHistory.length > 24) next.scoreHistory.shift();
@@ -1418,18 +1905,16 @@ export function advanceTurn(state: GameState): GameState {
         reason: 'National treasury collapsed below -$150B, triggering IMF bailout and cabinet resignation.',
         score: next.score,
       };
-    } else if (next.score >= 1150 && player.economy.happiness >= 72 && player.economy.softPower >= 78) {
+    } else if (next.score >= 1200 && player.economy.happiness >= 72 && player.economy.softPower >= 78) {
       next.victory = {
         state: 'WON',
         title: 'Global Superpower Mandate',
-        reason: `${player.name} achieved historic economic strength, high citizen happiness (${player.economy.happiness.toFixed(0)}), and global diplomatic leadership (${player.economy.softPower.toFixed(0)} soft power).`,
+        reason: `${player.name} achieved historic economic strength, citizen happiness (${player.economy.happiness.toFixed(0)}), and global leadership (${player.economy.softPower.toFixed(0)} soft power).`,
         score: next.score,
       };
     }
   }
 
-  // Clear old visit arcs after 2 turns
   next.visitArcs = next.visitArcs.filter((v) => next.turn - v.turn <= 2);
-
   return next;
 }

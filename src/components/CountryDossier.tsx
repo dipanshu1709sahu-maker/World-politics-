@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Ban,
   Check,
+  Crown,
   Gift,
   Handshake,
   MessageSquare,
@@ -12,8 +13,9 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { GameState } from '../game/types';
-import { COMMODITY_MAP, computeMilitaryPower } from '../game/worldData';
+import { COMMODITY_MAP, computeMilitaryPower, DEFENSE_TECHS } from '../game/worldData';
 import { getRelation } from '../game/simulation';
+import { InfoButton } from './InfoButton';
 
 interface CountryDossierProps {
   state: GameState;
@@ -25,6 +27,7 @@ interface CountryDossierProps {
   ) => void;
   onDeclareWar: (targetId: string) => void;
   onOpenDefenseTab: () => void;
+  onReleaseColony?: (colonyId: string) => void;
 }
 
 export const CountryDossier: React.FC<CountryDossierProps> = ({
@@ -34,10 +37,12 @@ export const CountryDossier: React.FC<CountryDossierProps> = ({
   onQuickDiplomacy,
   onDeclareWar,
   onOpenDefenseTab,
+  onReleaseColony,
 }) => {
   const c = state.countries[countryId] || state.countries[state.playerCountryId];
   const isPlayer = c.id === state.playerCountryId;
   const rel = getRelation(state.relations, state.playerCountryId, c.id);
+  const overlord = c.colonyOf ? state.countries[c.colonyOf] : null;
   const atWar = state.wars.some(
     (w) =>
       (w.attackerId === state.playerCountryId && w.defenderId === c.id) ||
@@ -67,13 +72,30 @@ export const CountryDossier: React.FC<CountryDossierProps> = ({
         <div className="text-xs text-[#CBD5E1] mt-0.5">
           {c.leaderTitle} {c.leaderName} · {c.capital}
         </div>
+        {overlord && (
+          <div className="mt-2 px-2.5 py-1.5 rounded bg-[#2B2212] border border-[#D99B26]/60 flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-[#FBBF24] flex items-center gap-1.5 font-medium">
+              <Crown className="w-3.5 h-3.5" />
+              Colony of {overlord.flag} {overlord.name}
+            </span>
+            {overlord.id === state.playerCountryId && onReleaseColony && (
+              <button
+                type="button"
+                onClick={() => onReleaseColony(c.id)}
+                className="text-[#CBD5E1] hover:text-white underline cursor-pointer"
+              >
+                Release
+              </button>
+            )}
+          </div>
+        )}
         {!isPlayer && (
-          <div className="mt-2.5 flex items-center justify-between text-xs pt-2 border-t border-[#1D2A40]">
-            <span className="text-[#91A0B8]">
+          <div className="mt-2.5 flex items-center justify-between gap-2 text-xs pt-2 border-t border-[#1D2A40]">
+            <span className="text-[#91A0B8] truncate">
               {atWar ? 'State of War' : rel.treaties.length ? rel.treaties.join(' · ').replace(/_/g, ' ') : 'Standard Ties'}
             </span>
             <span
-              className={`font-mono-num font-semibold ${
+              className={`font-mono-num font-semibold flex items-center gap-1 shrink-0 ${
                 atWar
                   ? 'text-[#F87171]'
                   : rel.score >= 30
@@ -83,7 +105,8 @@ export const CountryDossier: React.FC<CountryDossierProps> = ({
                       : 'text-[#FBBF24]'
               }`}
             >
-              Bond {rel.score > 0 ? `+${rel.score}` : rel.score} · Tariff {rel.tariff}%
+              <span>Bond {rel.score > 0 ? `+${rel.score}` : rel.score} · {rel.tariff}%</span>
+              <InfoButton topic="bond" language={state.language} />
             </span>
           </div>
         )}
@@ -108,11 +131,17 @@ export const CountryDossier: React.FC<CountryDossierProps> = ({
             <div className="font-mono-num text-sm text-[#F8FAFC] font-medium">${c.economy.treasury.toFixed(1)}B</div>
           </div>
           <div>
-            <div className="text-[#91A0B8]">Happiness Index</div>
+            <div className="text-[#91A0B8] flex items-center gap-1">
+              <span>Happiness</span>
+              <InfoButton topic="happiness" language={state.language} />
+            </div>
             <div className="font-mono-num text-sm text-[#34D399] font-medium">{c.economy.happiness.toFixed(1)} / 100</div>
           </div>
           <div>
-            <div className="text-[#91A0B8]">Soft Power</div>
+            <div className="text-[#91A0B8] flex items-center gap-1">
+              <span>Soft Power</span>
+              <InfoButton topic="softPower" language={state.language} />
+            </div>
             <div className="font-mono-num text-sm text-[#60A5FA] font-medium">{c.economy.softPower.toFixed(1)} / 100</div>
           </div>
           <div>
@@ -120,8 +149,8 @@ export const CountryDossier: React.FC<CountryDossierProps> = ({
             <div className="font-mono-num text-sm text-[#E8EDF4]">{c.economy.inflation.toFixed(1)}%</div>
           </div>
           <div>
-            <div className="text-[#91A0B8]">Public Approval</div>
-            <div className="font-mono-num text-sm text-[#E8EDF4]">{c.economy.approval.toFixed(0)}%</div>
+            <div className="text-[#91A0B8]">Defense Tech</div>
+            <div className="font-mono-num text-sm text-[#E8EDF4]">{c.unlockedTechs.length} / {DEFENSE_TECHS.length}</div>
           </div>
         </div>
 

@@ -20,6 +20,27 @@ export type StrategicBloc =
 
 export type WeaponType = 'troops' | 'tanks' | 'jets' | 'navy' | 'missiles' | 'drones';
 
+export type DefenseTechId =
+  | 'INFANTRY_ARMS'
+  | 'ARMOR_MBT'
+  | 'TACTICAL_UAV'
+  | 'FIFTH_GEN_AIR'
+  | 'LONG_RANGE_MISSILES'
+  | 'BLUE_WATER_NAVY'
+  | 'STRATEGIC_DETERRENT';
+
+export interface DefenseTechDef {
+  id: DefenseTechId;
+  name: string;
+  nameHi: string;
+  weaponType?: WeaponType | 'nukes';
+  rpCost: number;
+  moneyCostB: number;
+  summary: string;
+  summaryHi: string;
+  requires?: DefenseTechId;
+}
+
 export type TreatyType =
   | 'TRADE_PACT'
   | 'NON_AGGRESSION'
@@ -115,6 +136,9 @@ export interface Country {
   flag: string;
   economy: EconomyState;
   military: MilitaryInventory;
+  unlockedTechs: DefenseTechId[];
+  researchPoints: number;
+  colonyOf: string | null; // ID of overlord country if captured as a colony
   parties: Party[];
   lastGdpHistory: number[];
 }
@@ -128,6 +152,21 @@ export interface TradeRoute {
   valueB: number; // $B per quarter (calculated dynamically)
   tariffPct: number;
   isPactBoosted: boolean;
+  manualContract?: boolean;
+}
+
+export interface TradeRequest {
+  id: string;
+  turn: number;
+  direction: 'INCOMING' | 'OUTGOING';
+  kind: 'BUY_FROM_PLAYER' | 'SELL_TO_PLAYER'; // incoming perspective
+  partnerId: string;
+  commodity: CommodityId;
+  quantity: number;
+  pricePerUnitM: number;
+  totalValueB: number;
+  status: 'PENDING' | 'ACCEPTED' | 'REJECTED';
+  note?: string;
 }
 
 export interface BilateralRelation {
@@ -138,6 +177,20 @@ export interface BilateralRelation {
   visitsCount: number;
   armsSoldFromAToB: number; // $B cumulative
   proxyBacked: boolean; // A secretly supplies weapons against B's enemy
+}
+
+export interface WarAttritionSnapshot {
+  turn: number;
+  attTroopsLost: number;
+  attTanksLost: number;
+  attJetsLost: number;
+  attNavyLost: number;
+  attGdpLostB: number;
+  defTroopsLost: number;
+  defTanksLost: number;
+  defJetsLost: number;
+  defNavyLost: number;
+  defGdpLostB: number;
 }
 
 export interface ActiveWar {
@@ -152,6 +205,13 @@ export interface ActiveWar {
   backersForAttacker: string[]; // proxy weapon sponsors
   backersForDefender: string[]; // proxy weapon sponsors
   reason: string;
+  lastAttrition?: WarAttritionSnapshot;
+}
+
+export interface PendingWarVictory {
+  warId: string;
+  defeatedId: string;
+  reparationsB: number;
 }
 
 export interface ArmsTransaction {
@@ -191,7 +251,7 @@ export interface NewsItem {
   turn: number;
   year: number;
   quarter: number;
-  category: 'ECONOMY' | 'WAR' | 'DIPLOMACY' | 'UN' | 'ELECTION' | 'ARMS';
+  category: 'ECONOMY' | 'WAR' | 'DIPLOMACY' | 'UN' | 'ELECTION' | 'ARMS' | 'TRADE' | 'RESEARCH' | 'COLONY';
   headline: string;
   detail: string;
   countryIds: string[];
@@ -242,6 +302,7 @@ export interface DiplomacyMessage {
   timestamp: string;
   proposedDeal?: ProposedDeal;
   mood?: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  offlineFallback?: boolean;
 }
 
 export interface StateVisitSession {
@@ -268,8 +329,10 @@ export interface GameState {
   countries: Record<string, Country>;
   market: MarketState;
   tradeRoutes: TradeRoute[];
+  tradeRequests: TradeRequest[];
   relations: Record<string, BilateralRelation>; // key = `${a}__${b}`
   wars: ActiveWar[];
+  pendingWarVictory: PendingWarVictory | null;
   armsLog: ArmsTransaction[];
   unResolutions: UNResolution[];
   activeResolutionId: string | null;

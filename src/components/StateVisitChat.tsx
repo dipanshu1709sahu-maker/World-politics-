@@ -3,6 +3,8 @@ import { CheckCircle2, Loader2, Plane, Send, X } from 'lucide-react';
 import { DiplomacyMessage, GameState, ProposedDeal } from '../game/types';
 import { computeMilitaryPower } from '../game/worldData';
 import { getRelation, uid } from '../game/simulation';
+import { runOfflineSummitReply } from '../game/offlineDiplomacy';
+import { InfoButton } from './InfoButton';
 
 interface StateVisitChatProps {
   state: GameState;
@@ -53,6 +55,20 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
     onAppendMessage(partner.id, userMsg, 0);
     setSending(true);
 
+    const postOfflineFallback = () => {
+      const off = runOfflineSummitReply(text, player, partner, rel, state.language);
+      const replyMsg: DiplomacyMessage = {
+        id: uid('msg'),
+        sender: 'leader',
+        text: off.reply,
+        mood: off.mood,
+        timestamp: `${state.year} Q${state.quarter}`,
+        proposedDeal: off.deal,
+        offlineFallback: true,
+      };
+      onAppendMessage(partner.id, replyMsg, off.relationDelta);
+    };
+
     try {
       const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
       const response = await fetch(`${apiBase}/api/diplomacy/talk`, {
@@ -101,6 +117,13 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
         }),
       });
 
+      const contentType = response.headers.get('content-type') || '';
+      // In standalone Capacitor APKs without a backend server, /api/... serves index.html (text/html).
+      if (!contentType.includes('application/json')) {
+        postOfflineFallback();
+        return;
+      }
+
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data?.error || 'Could not reach leader summit channel.');
@@ -134,7 +157,13 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
       };
       onAppendMessage(partner.id, replyMsg, data.relationDelta || 0);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Network error during summit talk.');
+      // Network/unreachable backend in offline APK mode: route cleanly to built-in summit engine
+      const msg = err instanceof Error ? err.message : '';
+      if (err instanceof TypeError || /failed to fetch|network|unexpected token|load failed/i.test(msg)) {
+        postOfflineFallback();
+      } else {
+        setError(msg || 'Network error during summit talk.');
+      }
     } finally {
       setSending(false);
     }
@@ -214,8 +243,9 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
           {/* Summit Header */}
           <div className="px-5 py-3.5 bg-[#121B2B] border-b border-[#23324A] flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-[11px] text-[#D99B26]">
-                Official Bilateral Summit · {partner.capital} · Bond {rel.score > 0 ? `+${rel.score}` : rel.score} · Tariff {rel.tariff}%
+              <div className="text-[11px] text-[#D99B26] flex items-center gap-1.5 flex-wrap">
+                <span>Official Bilateral Summit · {partner.capital} · Bond {rel.score > 0 ? `+${rel.score}` : rel.score} · Tariff {rel.tariff}%</span>
+                <InfoButton topic="bond" language={state.language} />
               </div>
               <h3 className="font-display text-lg font-semibold text-[#F8FAFC] truncate">
                 {partner.flag} {partner.leaderTitle} {partner.leaderName} ({partner.name})
@@ -233,7 +263,7 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
           </div>
 
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
             {messages.length === 0 && (
               <div className="max-w-lg mx-auto text-center py-6 space-y-3">
                 <div className="text-sm text-[#CBD5E1]">
@@ -253,6 +283,7 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
                 <div className="text-[11px] text-[#91A0B8] mb-1">
                   {m.sender === 'player' ? `${player.flag} ${player.leaderName}` : `${partner.flag} ${partner.leaderName}`}
                   {m.mood ? ` · ${m.mood}` : ''}
+                  {m.offlineFallback ? ' · Offline Summit' : ''}
                 </div>
                 <div
                   className={`max-w-[82%] px-4 py-2.5 rounded-lg text-sm leading-relaxed ${

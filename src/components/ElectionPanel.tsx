@@ -2,6 +2,7 @@ import React from 'react';
 import { Bar, BarChart, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Award, Megaphone, Shield, Sparkles, TrendingUp, Users } from 'lucide-react';
 import { GameState } from '../game/types';
+import { InfoButton } from './InfoButton';
 
 interface ElectionPanelProps {
   state: GameState;
@@ -30,11 +31,12 @@ export const ElectionPanel: React.FC<ElectionPanelProps> = ({ state, onCampaignA
   ];
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-5 space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#23324A] pb-4">
         <div>
-          <h2 className="font-display text-2xl font-semibold text-[#F8FAFC]">
-            Domestic Elections, Approval &amp; Soft Power
+          <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#F8FAFC] flex items-center gap-2">
+            <span>Domestic Elections, Approval &amp; Soft Power</span>
+            <InfoButton topic="elections" language={state.language} />
           </h2>
           <p className="text-xs text-[#91A0B8] mt-1">
             {state.election.lastResultSummary}
@@ -103,13 +105,16 @@ export const ElectionPanel: React.FC<ElectionPanelProps> = ({ state, onCampaignA
         <div className="xl:col-span-5 bg-[#121B2B] border border-[#23324A] rounded-lg p-5 space-y-4">
           <h3 className="text-sm font-semibold text-[#F8FAFC]">Key Citizen Indices</h3>
           {[
-            { label: 'Happiness Index', val: player.economy.happiness, color: '#16A34A', note: 'Driven by jobs, welfare, low inflation & peace' },
-            { label: 'Soft Power & Prestige', val: player.economy.softPower, color: '#3B82F6', note: 'Driven by R&D, aid, pharma/IT exports & diplomacy' },
-            { label: 'Government Approval', val: player.economy.approval, color: '#E07A2B', note: 'Directly governs your reelection mandate' },
+            { label: 'Happiness Index', topic: 'happiness' as const, val: player.economy.happiness, color: '#16A34A', note: 'Driven by jobs, welfare, low inflation & peace' },
+            { label: 'Soft Power & Prestige', topic: 'softPower' as const, val: player.economy.softPower, color: '#3B82F6', note: 'Driven by R&D, aid, pharma/IT exports & diplomacy' },
+            { label: 'Government Approval', topic: 'approval' as const, val: player.economy.approval, color: '#E07A2B', note: 'Directly governs your reelection mandate' },
           ].map((m) => (
             <div key={m.label}>
               <div className="flex justify-between text-xs mb-1">
-                <span className="text-[#F8FAFC] font-medium">{m.label}</span>
+                <span className="text-[#F8FAFC] font-medium flex items-center gap-1.5">
+                  <span>{m.label}</span>
+                  <InfoButton topic={m.topic} language={state.language} />
+                </span>
                 <span className="font-mono-num text-[#E8EDF4]">{m.val.toFixed(1)} / 100</span>
               </div>
               <div className="h-2 bg-[#1D2B42] rounded-full overflow-hidden">

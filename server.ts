@@ -10,6 +10,25 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 
+// Allow Capacitor APK (https://localhost, capacitor://localhost) and local dev origins
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  const allowed =
+    !origin ||
+    origin === 'https://localhost' ||
+    origin === 'capacitor://localhost' ||
+    origin.startsWith('http://localhost') ||
+    origin.startsWith('http://127.0.0.1');
+  res.setHeader('Access-Control-Allow-Origin', allowed && origin ? origin : '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 function getGeminiClient(): GoogleGenAI {

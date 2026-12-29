@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Gavel, Landmark, Users } from 'lucide-react';
 import { GameState, UNResolutionType } from '../game/types';
+import { InfoButton } from './InfoButton';
 
 interface UNPanelProps {
   state: GameState;
@@ -30,7 +31,7 @@ export const UNPanel: React.FC<UNPanelProps> = ({
   const absCount = active ? Object.values(active.votes).filter((v) => v === 'ABSTAIN').length : 0;
 
   return (
-    <div className="h-full overflow-y-auto p-5 space-y-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-5 space-y-5">
       {/* Banner */}
       <div className="relative h-44 rounded-lg overflow-hidden border border-[#23324A]">
         <img
@@ -39,11 +40,14 @@ export const UNPanel: React.FC<UNPanelProps> = ({
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover opacity-50"
         />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0B1220] via-[#0B1220]/75 to-transparent flex items-end p-6">
+        <div className="absolute inset-0 bg-gradient-to-r from-[#0B1220] via-[#0B1220]/75 to-transparent flex items-end p-4 sm:p-6">
           <div className="flex flex-wrap items-end justify-between w-full gap-4">
             <div>
               <div className="text-xs text-[#D99B26] font-medium">Multilateral Diplomacy &amp; Global Law</div>
-              <h2 className="font-display text-3xl font-semibold text-[#F8FAFC] mt-1">United Nations Assembly</h2>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F8FAFC] mt-1 flex items-center gap-2">
+                <span>United Nations Assembly</span>
+                <InfoButton topic="unVeto" language={state.language} />
+              </h2>
               <p className="text-xs text-[#CBD5E1] mt-1">
                 {player.isP5
                   ? `${player.name} holds a Permanent Security Council Seat (Veto Power).`
@@ -51,7 +55,10 @@ export const UNPanel: React.FC<UNPanelProps> = ({
               </p>
             </div>
             <div className="font-mono-num text-xs text-right">
-              <div className="text-[#91A0B8]">Your Soft Power</div>
+              <div className="text-[#91A0B8] flex items-center justify-end gap-1">
+                <span>Your Soft Power</span>
+                <InfoButton topic="softPower" language={state.language} />
+              </div>
               <div className="text-xl font-semibold text-[#60A5FA]">{player.economy.softPower.toFixed(1)} / 100</div>
             </div>
           </div>

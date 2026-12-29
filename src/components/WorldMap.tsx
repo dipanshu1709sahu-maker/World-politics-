@@ -681,6 +681,11 @@ export const WorldMap: React.FC<WorldMapProps> = ({
             <span className="font-mono-num text-[#91A0B8]">{hovered.country.id}</span>
           </div>
           <div className="text-[11px] text-[#91A0B8] mt-0.5">{hovered.country.leaderName}</div>
+          {hovered.country.colonyOf && (
+            <div className="text-[10px] font-medium text-[#FBBF24] mt-0.5">
+              Colony of {state.countries[hovered.country.colonyOf]?.name || hovered.country.colonyOf}
+            </div>
+          )}
           <div className="mt-1.5 pt-1.5 border-t border-[#23324A] grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono-num text-[11px]">
             <span className="text-[#91A0B8]">GDP</span>
             <span className="text-right text-[#E8EDF4]">${hovered.country.economy.gdp.toLocaleString()}B</span>

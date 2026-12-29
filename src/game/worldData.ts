@@ -5,6 +5,8 @@ import {
   CommodityDef,
   CommodityId,
   Country,
+  DefenseTechDef,
+  DefenseTechId,
   NewsItem,
   TreatyType,
   UNResolution,
@@ -42,6 +44,108 @@ export const WEAPON_CATALOG: Record<
   drones: { name: 'Combat Drones (UAV)', nameHi: 'लड़ाकू ड्रोन', unitCostB: 2.1, batchSize: 45, powerWeight: 0.25, upkeepM: 14 },
 };
 
+export const DEFENSE_TECHS: DefenseTechDef[] = [
+  {
+    id: 'INFANTRY_ARMS',
+    name: 'Modern Infantry & Rifles',
+    nameHi: 'आधुनिक पैदल सेना',
+    weaponType: 'troops',
+    rpCost: 0,
+    moneyCostB: 0,
+    summary: 'Unlocks domestic infantry brigade recruitment.',
+    summaryHi: 'पैदल सेना की भर्ती खोलता है।',
+  },
+  {
+    id: 'ARMOR_MBT',
+    name: 'Main Battle Tanks (MBT)',
+    nameHi: 'युद्धक टैंक (MBT)',
+    weaponType: 'tanks',
+    rpCost: 25,
+    moneyCostB: 10,
+    requires: 'INFANTRY_ARMS',
+    summary: 'Unlocks heavy tank production for ground wars.',
+    summaryHi: 'भारी टैंक बनाने की तकनीक।',
+  },
+  {
+    id: 'TACTICAL_UAV',
+    name: 'Combat Drones (UAV)',
+    nameHi: 'लड़ाकू ड्रोन (UAV)',
+    weaponType: 'drones',
+    rpCost: 35,
+    moneyCostB: 14,
+    requires: 'INFANTRY_ARMS',
+    summary: 'Unlocks drone swarms for low-cost recon & strikes.',
+    summaryHi: 'ड्रोन निर्माण और सटीक हमले।',
+  },
+  {
+    id: 'FIFTH_GEN_AIR',
+    name: 'Advanced Fighter Jets',
+    nameHi: 'आधुनिक लड़ाकू विमान',
+    weaponType: 'jets',
+    rpCost: 60,
+    moneyCostB: 28,
+    requires: 'ARMOR_MBT',
+    summary: 'Unlocks supersonic fighter squadron manufacturing.',
+    summaryHi: 'लड़ाकू विमान बनाने की क्षमता।',
+  },
+  {
+    id: 'LONG_RANGE_MISSILES',
+    name: 'Long-Range Missile Defense',
+    nameHi: 'मिसाइल और एयर डिफेंस',
+    weaponType: 'missiles',
+    rpCost: 65,
+    moneyCostB: 32,
+    requires: 'TACTICAL_UAV',
+    summary: 'Unlocks air-defense & ballistic missile batteries.',
+    summaryHi: 'लंबी दूरी की मिसाइलें।',
+  },
+  {
+    id: 'BLUE_WATER_NAVY',
+    name: 'Blue-Water Destroyers',
+    nameHi: 'नौसेना युद्धपोत',
+    weaponType: 'navy',
+    rpCost: 70,
+    moneyCostB: 36,
+    requires: 'ARMOR_MBT',
+    summary: 'Unlocks naval destroyer construction for blockades.',
+    summaryHi: 'समुद्री नाकेबंदी हेतु युद्धपोत।',
+  },
+  {
+    id: 'STRATEGIC_DETERRENT',
+    name: 'Nuclear Deterrent Program',
+    nameHi: 'परमाणु हथियार कार्यक्रम',
+    weaponType: 'nukes',
+    rpCost: 130,
+    moneyCostB: 95,
+    requires: 'LONG_RANGE_MISSILES',
+    summary: 'Massive strategic deterrence (+25 warheads). May anger UN.',
+    summaryHi: 'बड़ी सुरक्षा शक्ति (+25 वारहेड), UN विरोध संभव।',
+  },
+];
+
+export const WEAPON_REQUIRED_TECH: Record<WeaponType, DefenseTechId> = {
+  troops: 'INFANTRY_ARMS',
+  tanks: 'ARMOR_MBT',
+  drones: 'TACTICAL_UAV',
+  jets: 'FIFTH_GEN_AIR',
+  missiles: 'LONG_RANGE_MISSILES',
+  navy: 'BLUE_WATER_NAVY',
+};
+
+export function getStartingTechs(id: string): DefenseTechId[] {
+  const fullNoNuke: DefenseTechId[] = ['INFANTRY_ARMS', 'ARMOR_MBT', 'TACTICAL_UAV', 'FIFTH_GEN_AIR', 'LONG_RANGE_MISSILES', 'BLUE_WATER_NAVY'];
+  const fullNuke: DefenseTechId[] = [...fullNoNuke, 'STRATEGIC_DETERRENT'];
+  if (['USA', 'RUS', 'CHN', 'IND', 'FRA', 'GBR', 'ISR', 'PAK', 'PRK'].includes(id)) return fullNuke;
+  if (['DEU', 'JPN', 'KOR', 'ITA', 'TUR', 'IRN', 'UKR', 'ESP', 'NLD', 'POL', 'BRA', 'AUS', 'CAN', 'TWN'].includes(id)) {
+    return fullNoNuke;
+  }
+  if (['SAU', 'ARE', 'EGY', 'IDN', 'VNM', 'ZAF', 'ARG'].includes(id)) {
+    return ['INFANTRY_ARMS', 'ARMOR_MBT', 'TACTICAL_UAV'];
+  }
+  // Developing / smaller militaries must research advanced weapons!
+  return ['INFANTRY_ARMS', 'ARMOR_MBT'];
+}
+
 export function relKey(a: string, b: string): string {
   return `${a}__${b}`;
 }
@@ -59,7 +163,7 @@ export function computeMilitaryPower(m: Country['military']): number {
   return Math.round(base * readinessMult + nukeBonus);
 }
 
-type SeedCountry = Omit<Country, 'parties' | 'lastGdpHistory'> & {
+type SeedCountry = Omit<Country, 'parties' | 'lastGdpHistory' | 'unlockedTechs' | 'researchPoints' | 'colonyOf'> & {
   parties?: Country['parties'];
 };
 
@@ -537,6 +641,9 @@ export function createInitialCountries(): Record<string, Country> {
     }
     out[c.id] = {
       ...c,
+      unlockedTechs: getStartingTechs(c.id),
+      researchPoints: Math.round(c.economy.rdPct * 16),
+      colonyOf: null,
       parties,
       lastGdpHistory: [
         Number((c.economy.gdp * 0.94).toFixed(0)),

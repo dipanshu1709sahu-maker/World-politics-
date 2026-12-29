@@ -1,7 +1,15 @@
 import { useEffect, useState } from 'react';
 import {
+  BookOpen,
+  Factory,
   FastForward,
+  Globe2,
+  Landmark,
+  MessageSquare,
   RotateCcw,
+  Shield,
+  Trophy,
+  Vote,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -9,6 +17,7 @@ import {
   ActiveTab,
   CommodityId,
   Country,
+  DefenseTechId,
   DiplomacyMessage,
   GameState,
   MapLayer,
@@ -17,6 +26,7 @@ import {
   WeaponType,
 } from './game/types';
 import {
+  acceptTradeRequest,
   advanceTurn,
   applySignedDeal,
   buildFactory,
@@ -33,10 +43,15 @@ import {
   produceWeapons,
   proposePeaceTreaty,
   proposeUNResolution,
+  rejectTradeRequest,
+  releaseColony,
+  researchDefenseTech,
   resolveActiveUNVote,
+  resolveWarVictory,
   runCampaignAction,
   saveGame,
   sellWeaponsTo,
+  sendManualTradeRequest,
   triggerProxyConflict,
   uid,
   updatePolicySliders,
@@ -52,6 +67,9 @@ import { UNPanel } from './components/UNPanel';
 import { ElectionPanel } from './components/ElectionPanel';
 import { RankingsPanel } from './components/RankingsPanel';
 import { StateVisitChat } from './components/StateVisitChat';
+import { GameGuideModal, InfoButton } from './components/InfoButton';
+import { GDPBreakdownModal } from './components/GDPBreakdownModal';
+import { VictoryTermsModal } from './components/VictoryTermsModal';
 
 export default function App() {
   const [savedExists, setSavedExists] = useState(false);
@@ -61,6 +79,8 @@ export default function App() {
   const [selectedCountryId, setSelectedCountryId] = useState<string>('IND');
   const [visitPartnerId, setVisitPartnerId] = useState<string>('USA');
   const [visitModalOpen, setVisitModalOpen] = useState(false);
+  const [gdpModalOpen, setGdpModalOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   useEffect(() => {
@@ -76,7 +96,7 @@ export default function App() {
     setToast({ msg, tone });
     window.setTimeout(() => {
       setToast((prev) => (prev?.msg === msg ? null : prev));
-    }, 3600);
+    }, 3800);
   };
 
   const handleStart = (countryId: string, difficulty: GameState['difficulty'], language: 'en' | 'hi') => {
@@ -103,6 +123,8 @@ export default function App() {
     setSavedExists(false);
     setGame(null);
     setVisitModalOpen(false);
+    setGdpModalOpen(false);
+    setGuideOpen(false);
   };
 
   if (!game) {
@@ -112,6 +134,7 @@ export default function App() {
   const player = game.countries[game.playerCountryId];
   const isHi = game.language === 'hi';
   const quartersToElection = Math.max(0, game.election.nextElectionTurn - game.turn);
+  const pendingTrades = game.tradeRequests.filter((r) => r.status === 'PENDING').length;
 
   const handleNextQuarter = () => {
     const next = advanceTurn(game);
@@ -220,10 +243,37 @@ export default function App() {
     notify(res.msg, res.ok ? 'ok' : 'err');
   };
 
+  const handleAcceptTrade = (requestId: string) => {
+    const res = acceptTradeRequest(game, requestId);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
+  const handleRejectTrade = (requestId: string) => {
+    setGame(rejectTradeRequest(game, requestId));
+    playSfx('click', game.soundEnabled);
+    notify(isHi ? 'ट्रेड अनुरोध मना कर दिया गया।' : 'Trade request declined.', 'warn');
+  };
+
+  const handleSendManualTrade = (partnerId: string, commodity: CommodityId, mode: 'SELL' | 'BUY', quantity: number) => {
+    const res = sendManualTradeRequest(game, partnerId, commodity, mode, quantity);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
   const handleUpdatePolicy = (
     patch: Partial<Pick<Country['economy'], 'taxRate' | 'tariffRate' | 'welfarePct' | 'rdPct'>> & { defenseBudgetPct?: number }
   ) => {
     setGame(updatePolicySliders(game, patch));
+  };
+
+  const handleResearchTech = (techId: DefenseTechId) => {
+    const res = researchDefenseTech(game, techId);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
   };
 
   const handleProduceWeapon = (wt: WeaponType) => {
@@ -268,6 +318,20 @@ export default function App() {
     notify(res.msg, res.ok ? 'warn' : 'err');
   };
 
+  const handleResolveVictory = (choice: 'COLONY' | 'REPARATIONS' | 'FRIENDLY_REGIME') => {
+    const res = resolveWarVictory(game, choice);
+    setGame(res.next);
+    playSfx(res.ok ? 'election' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
+  const handleReleaseColony = (colonyId: string) => {
+    const res = releaseColony(game, colonyId);
+    setGame(res.next);
+    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
   const handlePeaceTreaty = (warId: string) => {
     const res = proposePeaceTreaty(game, warId);
     setGame(res.next);
@@ -308,28 +372,29 @@ export default function App() {
     notify(res.msg, res.ok ? 'ok' : 'err');
   };
 
-  const navItems: Array<{ id: ActiveTab; label: string }> = [
-    { id: 'MAP', label: isHi ? 'नक्शा' : 'World Map' },
-    { id: 'ECONOMY', label: isHi ? 'अर्थव्यवस्था' : 'Economy' },
-    { id: 'DEFENSE', label: isHi ? 'रक्षा और युद्ध' : 'Defense' },
-    { id: 'DIPLOMACY', label: isHi ? 'कूटनीति' : 'Summits' },
-    { id: 'UN', label: 'UN' },
-    { id: 'ELECTION', label: isHi ? 'चुनाव' : 'Elections' },
-    { id: 'RANKINGS', label: isHi ? 'रैंकिंग' : 'Rankings' },
+  const navItems: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof Globe2; badge?: number }> = [
+    { id: 'MAP', label: isHi ? 'नक्शा' : 'World Map', shortLabel: isHi ? 'नक्शा' : 'Map', icon: Globe2 },
+    { id: 'ECONOMY', label: isHi ? 'अर्थव्यवस्था' : 'Economy', shortLabel: isHi ? 'अर्थ' : 'Economy', icon: Factory, badge: pendingTrades },
+    { id: 'DEFENSE', label: isHi ? 'रक्षा और युद्ध' : 'Defense', shortLabel: isHi ? 'रक्षा' : 'Defense', icon: Shield },
+    { id: 'DIPLOMACY', label: isHi ? 'कूटनीति' : 'Summits', shortLabel: isHi ? 'बातचीत' : 'Summits', icon: MessageSquare },
+    { id: 'UN', label: 'UN', shortLabel: 'UN', icon: Landmark },
+    { id: 'ELECTION', label: isHi ? 'चुनाव' : 'Elections', shortLabel: isHi ? 'चुनाव' : 'Vote', icon: Vote },
+    { id: 'RANKINGS', label: isHi ? 'रैंकिंग' : 'Rankings', shortLabel: isHi ? 'रैंक' : 'Ranks', icon: Trophy },
   ];
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B1220] text-[#E8EDF4] overflow-hidden">
-      {/* Top Bar Contract: Single Wordmark — Nav Links — 1 Primary Action */}
-      <header className="h-14 px-5 bg-[#0F1726] border-b border-[#23324A] flex items-center justify-between gap-8 shrink-0">
+      {/* Top Bar: Clean on Mobile (Wordmark + Guide + Next Quarter), 3-Zone on Desktop */}
+      <header className="h-14 px-3.5 md:px-5 bg-[#0F1726] border-b border-[#23324A] flex items-center justify-between gap-3 md:gap-6 shrink-0">
         <button
           onClick={() => setActiveTab('MAP')}
-          className="font-display text-lg font-semibold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
+          className="font-display text-base md:text-lg font-semibold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
         >
           Global Mandate
         </button>
 
-        <nav className="flex items-center gap-5 overflow-x-auto no-scrollbar text-sm">
+        {/* Desktop Nav Links */}
+        <nav className="hidden md:flex items-center gap-5 overflow-x-auto no-scrollbar text-sm">
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
@@ -339,57 +404,93 @@ export default function App() {
                   setActiveTab(item.id);
                   playSfx('click', game.soundEnabled);
                 }}
-                className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 flex items-center gap-1.5 ${
                   active
                     ? 'text-[#F8FAFC] border-[#E07A2B] font-medium'
                     : 'text-[#91A0B8] border-transparent hover:text-[#E8EDF4]'
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {item.badge && item.badge > 0 ? (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#E07A2B] text-[#0B1220] text-[10px] font-bold font-mono-num">
+                    {item.badge}
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </nav>
 
-        <button
-          onClick={handleNextQuarter}
-          className="flex items-center gap-1.5 px-4 py-1.5 bg-[#E07A2B] hover:bg-[#EB883B] text-[#0B1220] text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <FastForward className="w-3.5 h-3.5" />
-          <span>{isHi ? 'अगली तिमाही' : 'Next Quarter'}</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setGuideOpen(true)}
+            className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-md bg-[#162338] border border-[#263854] text-[#FBBF24] cursor-pointer"
+            aria-label="Game Guide"
+          >
+            <BookOpen className="w-4 h-4" />
+          </button>
+          <button
+            onClick={handleNextQuarter}
+            className="flex items-center gap-1.5 px-3.5 md:px-4 py-2 md:py-1.5 bg-[#E07A2B] hover:bg-[#EB883B] text-[#0B1220] text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FastForward className="w-3.5 h-3.5" />
+            <span>{isHi ? 'अगली तिमाही' : 'Next Quarter'}</span>
+          </button>
+        </div>
       </header>
 
-      {/* Compact National Telemetry Strip */}
-      <div className="px-5 py-2 bg-[#121B2B] border-b border-[#23324A] flex flex-wrap items-center justify-between gap-x-6 gap-y-1 text-xs shrink-0">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
-          <span className="font-medium text-[#F8FAFC] whitespace-nowrap">
+      {/* Compact National Telemetry Strip — readable on phone & desktop */}
+      <div className="px-3.5 md:px-5 py-2 bg-[#121B2B] border-b border-[#23324A] flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs shrink-0">
+        <div className="flex flex-wrap items-center gap-x-3.5 md:gap-x-5 gap-y-1">
+          <span className="font-semibold text-[#F8FAFC] whitespace-nowrap">
             {player.flag} {isHi ? player.nameHi : player.name}
           </span>
           <span className="text-[#91A0B8] font-mono-num whitespace-nowrap">
             {game.year} Q{game.quarter}
           </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            GDP <b className="text-[#F8FAFC]">${player.economy.gdp.toLocaleString()}B</b> ({player.economy.gdpGrowth >= 0 ? '+' : ''}{player.economy.gdpGrowth}%)
+          <button
+            type="button"
+            onClick={() => setGdpModalOpen(true)}
+            className="text-[#CBD5E1] font-mono-num whitespace-nowrap hover:bg-[#1C2A42] px-1.5 py-0.5 rounded border border-transparent hover:border-[#2A3C58] transition-colors cursor-pointer"
+            title={isHi ? 'GDP बढ़ाने के तरीके देखें' : 'Tap to see how to grow GDP'}
+          >
+            GDP <b className="text-[#F8FAFC]">${player.economy.gdp.toLocaleString()}B</b>{' '}
+            <span className={`underline decoration-dotted ${player.economy.gdpGrowth >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'}`}>
+              ({player.economy.gdpGrowth >= 0 ? '+' : ''}{player.economy.gdpGrowth}%)
+            </span>
+          </button>
+          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap inline-flex items-center gap-1">
+            <span>Treasury <b className={player.economy.treasury >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'}>${player.economy.treasury.toFixed(1)}B</b></span>
+            <InfoButton topic="treasury" language={game.language} />
           </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            Treasury <b className={player.economy.treasury >= 0 ? 'text-[#34D399]' : 'text-[#F87171]'}>${player.economy.treasury.toFixed(1)}B</b>
+          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap inline-flex items-center gap-1">
+            <span>Happy <b className="text-[#34D399]">{player.economy.happiness.toFixed(0)}</b></span>
+            <InfoButton topic="happiness" language={game.language} />
           </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            Happiness <b className="text-[#34D399]">{player.economy.happiness.toFixed(0)}</b>
+          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap inline-flex items-center gap-1">
+            <span>Soft <b className="text-[#60A5FA]">{player.economy.softPower.toFixed(0)}</b></span>
+            <InfoButton topic="softPower" language={game.language} />
           </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            Soft Power <b className="text-[#60A5FA]">{player.economy.softPower.toFixed(0)}</b>
+          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap inline-flex items-center gap-1">
+            <span>Vote <b className="text-[#FBBF24]">{player.economy.approval.toFixed(0)}%</b> · {quartersToElection}Q</span>
+            <InfoButton topic="approval" language={game.language} />
           </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            Approval <b className="text-[#FBBF24]">{player.economy.approval.toFixed(0)}%</b> · Election {quartersToElection}Q
-          </span>
-          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap">
-            Military <b className="text-[#F8FAFC]">{computeMilitaryPower(player.military)}</b>
+          <span className="text-[#CBD5E1] font-mono-num whitespace-nowrap inline-flex items-center gap-1">
+            <span>Mil <b className="text-[#F8FAFC]">{computeMilitaryPower(player.military)}</b></span>
+            <InfoButton topic="military" language={game.language} />
           </span>
         </div>
 
         <div className="flex items-center gap-3 text-[11px] shrink-0">
+          <button
+            type="button"
+            onClick={() => setGuideOpen(true)}
+            className="hidden md:inline-flex items-center gap-1 text-[#FBBF24] hover:text-[#FDE68A] whitespace-nowrap cursor-pointer"
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>{isHi ? 'गाइड' : 'Guide'}</span>
+          </button>
           <button
             onClick={() => setGame({ ...game, language: game.language === 'en' ? 'hi' : 'en' })}
             className="text-[#91A0B8] hover:text-[#F8FAFC] whitespace-nowrap cursor-pointer"
@@ -415,11 +516,11 @@ export default function App() {
       </div>
 
       {/* Main Content Area */}
-      <main className="flex-1 min-h-0 overflow-hidden relative">
+      <main className="flex-1 min-h-0 overflow-hidden relative pb-[66px] md:pb-0">
         {activeTab === 'MAP' && (
-          <div className="h-full p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <div className="lg:col-span-8 xl:col-span-9 min-h-[380px] h-full flex flex-col gap-3">
-              <div className="flex-1 min-h-0">
+          <div className="h-full p-3 md:p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 md:gap-4 overflow-y-auto lg:overflow-hidden">
+            <div className="lg:col-span-8 xl:col-span-9 min-h-[340px] lg:min-h-0 lg:h-full flex flex-col gap-3">
+              <div className="flex-1 min-h-[300px] lg:min-h-0">
                 <WorldMap
                   state={game}
                   selectedCountryId={selectedCountryId}
@@ -432,7 +533,7 @@ export default function App() {
                 />
               </div>
               {/* Compact World Wire Strip */}
-              <div className="px-4 py-2 bg-[#121B2B] border border-[#23324A] rounded-md flex items-center justify-between gap-4 text-xs shrink-0">
+              <div className="px-3.5 py-2 bg-[#121B2B] border border-[#23324A] rounded-md flex items-center justify-between gap-3 text-xs shrink-0">
                 <div className="truncate text-[#CBD5E1]">
                   <span className="text-[#D99B26] font-medium mr-2">Latest · {game.news[0]?.category}</span>
                   {game.news[0]?.headline}
@@ -441,11 +542,11 @@ export default function App() {
                   onClick={() => setActiveTab('RANKINGS')}
                   className="text-[#60A5FA] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  All Dispatches
+                  All News
                 </button>
               </div>
             </div>
-            <div className="lg:col-span-4 xl:col-span-3 min-h-0 h-full">
+            <div className="lg:col-span-4 xl:col-span-3 min-h-[420px] lg:min-h-0 lg:h-full">
               <CountryDossier
                 state={game}
                 countryId={selectedCountryId}
@@ -453,6 +554,7 @@ export default function App() {
                 onQuickDiplomacy={handleQuickDiplomacy}
                 onDeclareWar={handleDeclareWar}
                 onOpenDefenseTab={() => setActiveTab('DEFENSE')}
+                onReleaseColony={handleReleaseColony}
               />
             </div>
           </div>
@@ -464,6 +566,10 @@ export default function App() {
             onBuildFactory={handleBuildFactory}
             onDownsizeFactory={handleDownsizeFactory}
             onUpdatePolicy={handleUpdatePolicy}
+            onAcceptTrade={handleAcceptTrade}
+            onRejectTrade={handleRejectTrade}
+            onSendManualTrade={handleSendManualTrade}
+            onOpenGdpBreakdown={() => setGdpModalOpen(true)}
           />
         )}
 
@@ -477,11 +583,13 @@ export default function App() {
             onWarTactic={handleWarTactic}
             onPeaceTreaty={handlePeaceTreaty}
             onDeclareWar={handleDeclareWar}
+            onResearchTech={handleResearchTech}
+            onReleaseColony={handleReleaseColony}
           />
         )}
 
         {activeTab === 'DIPLOMACY' && (
-          <div className="h-full p-4">
+          <div className="h-full p-2.5 md:p-4">
             <StateVisitChat
               state={game}
               partnerId={visitPartnerId}
@@ -523,7 +631,7 @@ export default function App() {
         {/* Toast Notification */}
         {toast && (
           <div
-            className={`fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-md border text-xs font-medium shadow-xl ${
+            className={`fixed bottom-20 md:bottom-5 left-3 right-3 md:left-auto md:right-5 z-50 md:max-w-md px-4 py-2.5 rounded-md border text-xs font-medium shadow-xl ${
               toast.tone === 'err'
                 ? 'bg-[#451414] border-[#DC2626] text-[#FECACA]'
                 : toast.tone === 'warn'
@@ -535,6 +643,51 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Mobile Bottom Navigation Bar — big readable labels, >=44px touch targets */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-[66px] bg-[#0F1726]/98 border-t border-[#23324A] flex items-stretch overflow-x-auto no-scrollbar"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(item.id);
+                playSfx('click', game.soundEnabled);
+              }}
+              className={`relative flex-1 min-w-[54px] flex flex-col items-center justify-center gap-1 px-1 transition-colors cursor-pointer ${
+                active ? 'text-[#E07A2B] bg-[#162338]' : 'text-[#91A0B8] hover:text-[#E8EDF4]'
+              }`}
+            >
+              <Icon className="w-[18px] h-[18px]" />
+              <span className="text-[10.5px] font-medium leading-none whitespace-nowrap">{item.shortLabel}</span>
+              {item.badge && item.badge > 0 ? (
+                <span className="absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#E07A2B] text-[#0B1220] text-[9px] font-bold flex items-center justify-center font-mono-num">
+                  {item.badge}
+                </span>
+              ) : null}
+              {active && <span className="absolute top-0 inset-x-2 h-[2px] bg-[#E07A2B] rounded-b" />}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Modals */}
+      <GDPBreakdownModal
+        state={game}
+        open={gdpModalOpen}
+        onClose={() => setGdpModalOpen(false)}
+        onNavigateTab={(tab) => setActiveTab(tab)}
+      />
+
+      <VictoryTermsModal state={game} onResolve={handleResolveVictory} />
+
+      <GameGuideModal open={guideOpen} language={game.language} onClose={() => setGuideOpen(false)} />
 
       {/* State Visit Modal (launched from Map Country Dossier) */}
       {visitModalOpen && (

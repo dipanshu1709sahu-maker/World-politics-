@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Newspaper, Trophy } from 'lucide-react';
 import { GameState } from '../game/types';
 import { computeMilitaryPower } from '../game/worldData';
+import { InfoButton } from './InfoButton';
 
 interface RankingsPanelProps {
   state: GameState;
@@ -24,12 +25,13 @@ export const RankingsPanel: React.FC<RankingsPanelProps> = ({ state, onSelectCou
   }, [state.countries, sortBy]);
 
   return (
-    <div className="h-full overflow-y-auto p-5 grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+    <div className="h-full overflow-y-auto p-4 sm:p-5 grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
       <div className="xl:col-span-8 bg-[#121B2B] border border-[#23324A] rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-[#23324A] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-[#F8FAFC]">
             <Trophy className="w-4 h-4 text-[#D99B26]" />
-            Global Power Index ({rows.length} Nations)
+            <span>Global Power Index ({rows.length} Nations)</span>
+            <InfoButton topic="gdp" language={state.language} />
           </div>
           <div className="flex items-center gap-1 p-0.5 bg-[#0B1220] border border-[#23324A] rounded-md text-[11px]">
             {([
@@ -73,7 +75,12 @@ export const RankingsPanel: React.FC<RankingsPanelProps> = ({ state, onSelectCou
                 >
                   <td className="py-2.5 px-4 font-mono-num text-[#91A0B8]">{idx + 1}</td>
                   <td className="py-2.5 px-3">
-                    <div className="font-medium text-[#F8FAFC]">{c.flag} {c.name}</div>
+                    <div className="font-medium text-[#F8FAFC]">
+                      {c.flag} {c.name}
+                      {c.colonyOf && (
+                        <span className="ml-1.5 text-[10px] text-[#FBBF24]">Colony of {c.colonyOf}</span>
+                      )}
+                    </div>
                     <div className="text-[11px] text-[#91A0B8]">{c.leaderName}</div>
                   </td>
                   <td className="py-2.5 px-3 text-right font-mono-num text-[#E8EDF4]">${c.economy.gdp.toLocaleString()}</td>
