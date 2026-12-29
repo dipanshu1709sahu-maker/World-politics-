@@ -54,7 +54,8 @@ export const StateVisitChat: React.FC<StateVisitChatProps> = ({
     setSending(true);
 
     try {
-      const response = await fetch('/api/diplomacy/talk', {
+      const apiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
+      const response = await fetch(`${apiBase}/api/diplomacy/talk`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

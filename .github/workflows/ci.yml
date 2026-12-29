@@ -1,4 +1,4 @@
-name: Build and Check
+name: Build Android APK
 
 on:
   push:
@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Typecheck & Build
+  build-apk:
+    name: Build Global Mandate APK
     runs-on: ubuntu-latest
 
     steps:
@@ -22,18 +22,49 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
       - name: Run TypeScript check
         run: npm run lint
 
-      - name: Build production app
+      - name: Build web app
         run: npm run build
 
-      - name: Upload build artifact (downloadable ZIP)
+      - name: Ensure Android platform exists
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Accept Android SDK licenses & install required SDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -f "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" || true
+          fi
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK for easy download
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk GlobalMandate.apk
+
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v6
         with:
-          name: global-mandate-build
-          path: dist/
+          name: GlobalMandate-APK
+          path: GlobalMandate.apk
           retention-days: 30
