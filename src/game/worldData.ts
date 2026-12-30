@@ -164,7 +164,7 @@ export function computeMilitaryPower(m: Country['military']): number {
 }
 
 type SeedCountry = Omit<Country, 'economy' | 'parties' | 'lastGdpHistory' | 'unlockedTechs' | 'researchPoints' | 'colonyOf'> & {
-  economy: Omit<Country['economy'], 'stockpiles' | 'withholdPct'>;
+  economy: Omit<Country['economy'], 'warehouse' | 'stockpiles' | 'withholdPct' | 'lastQuarterFlow' | 'populationGrowthPct'>;
   parties?: Country['parties'];
 };
 
@@ -640,13 +640,27 @@ export function createInitialCountries(): Record<string, Country> {
     } else {
       parties = makeDefaultParties(c.id, 'IND', `${c.name} Ruling Coalition`, 'Opposition Alliance', 'Reform Movement');
     }
+    const warehouse = {} as Record<CommodityId, number>;
     const stockpiles = {} as Record<CommodityId, number>;
     const withholdPct = {} as Record<CommodityId, number>;
+    const lastQuarterFlow = {} as NonNullable<Country['economy']['lastQuarterFlow']>;
     for (const com of COMMODITIES) {
+      const prod = c.economy.factories[com.id] || 0;
+      const dem = c.economy.demand[com.id] || 0;
+      const surplus = Math.max(0, prod - dem);
+      // Real starting inventory in the national warehouse!
+      warehouse[com.id] = surplus > 0 ? Math.max(6, Math.round(surplus * 1.5)) : Math.max(2, Math.round(prod * 0.25));
       stockpiles[com.id] = 0;
       withholdPct[com.id] = 0;
+      lastQuarterFlow[com.id] = {
+        produced: prod,
+        consumed: dem,
+        net: prod - dem,
+        toWarehouse: Math.max(0, surplus),
+        toReserve: 0,
+      };
     }
-    // Realistic initial strategic stockpiling by major producers
+    // Realistic initial strategic reserve vault holdings by major producers
     if (['SAU', 'RUS', 'USA', 'ARE'].includes(c.id)) {
       stockpiles.oil_gas = 28;
       withholdPct.oil_gas = c.id === 'SAU' ? 20 : 10;
@@ -662,13 +676,24 @@ export function createInitialCountries(): Record<string, Country> {
       stockpiles.grain = 20;
     }
 
+    const popGrowthMap: Record<string, number> = {
+      NGA: 2.4, PAK: 1.9, EGY: 1.6, BGD: 1.1, IDN: 1.0, IND: 0.95, MEX: 0.9,
+      ARG: 0.85, SAU: 1.3, ARE: 1.2, ISR: 1.6, VNM: 0.8, ZAF: 1.1, TUR: 0.7,
+      BRA: 0.6, USA: 0.55, AUS: 1.1, CAN: 1.0, IRN: 0.75, LKA: 0.45, FRA: 0.3,
+      GBR: 0.4, NLD: 0.35, ESP: 0.25, POL: 0.1, CHN: 0.05, RUS: -0.1,
+      DEU: 0.05, ITA: -0.15, JPN: -0.35, KOR: -0.1, TWN: 0.05, UKR: -0.25, PRK: 0.35,
+    };
+
     out[c.id] = {
       ...c,
       economy: {
         ...c.economy,
         tariffRate: 18, // Universal 18% default tariff
+        populationGrowthPct: popGrowthMap[c.id] ?? 0.6,
+        warehouse,
         stockpiles,
         withholdPct,
+        lastQuarterFlow,
       },
       unlockedTechs: getStartingTechs(c.id),
       researchPoints: Math.round(c.economy.rdPct * 16),

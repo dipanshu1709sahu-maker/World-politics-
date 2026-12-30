@@ -4,6 +4,7 @@ import {
   Factory,
   FastForward,
   Globe2,
+  HelpCircle,
   Landmark,
   MessageSquare,
   RotateCcw,
@@ -47,6 +48,7 @@ import {
   executeWarTactic,
   loadGame,
   lobbyUNResolution,
+  moveReserveToWarehouse,
   performQuickDiplomacy,
   produceWeapons,
   proposePeaceTreaty,
@@ -83,6 +85,7 @@ import { GroupsPanel } from './components/GroupsPanel';
 import { GameGuideModal, InfoButton } from './components/InfoButton';
 import { GDPBreakdownModal } from './components/GDPBreakdownModal';
 import { VictoryTermsModal } from './components/VictoryTermsModal';
+import { CelebrationBanner, CelebrationPayload } from './components/CelebrationBanner';
 
 export default function App() {
   const [savedExists, setSavedExists] = useState(false);
@@ -94,6 +97,8 @@ export default function App() {
   const [visitModalOpen, setVisitModalOpen] = useState(false);
   const [gdpModalOpen, setGdpModalOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [guideInitialTab, setGuideInitialTab] = useState<'guide' | 'qa'>('qa');
+  const [celebration, setCelebration] = useState<CelebrationPayload | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   useEffect(() => {
@@ -104,6 +109,15 @@ export default function App() {
   useEffect(() => {
     if (game) saveGame(game);
   }, [game]);
+
+  const openGuideModal = (initialTab: 'guide' | 'qa') => {
+    setGuideInitialTab(initialTab);
+    setGuideOpen(true);
+  };
+
+  const celebrate = (title: string, subtitle: string, tone: CelebrationPayload['tone'] = 'gold') => {
+    setCelebration({ id: Date.now() + Math.random(), title, subtitle, tone });
+  };
 
   const notify = (msg: string, tone: 'ok' | 'warn' | 'err' = 'ok') => {
     setToast({ msg, tone });
@@ -230,6 +244,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Treaty Ratified!', deal.title, 'gold');
   };
 
   const handleQuickDiplomacy = (
@@ -261,6 +276,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Trade Completed', res.msg, 'emerald');
   };
 
   const handleRejectTrade = (requestId: string) => {
@@ -274,6 +290,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate(mode === 'SELL' ? 'Export Executed' : 'Import Delivered', res.msg, 'emerald');
   };
 
   const handleUpdatePolicy = (
@@ -287,6 +304,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Defense Tech Unlocked!', res.msg, 'sapphire');
   };
 
   const handleProduceWeapon = (wt: WeaponType) => {
@@ -336,6 +354,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'election' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('War Victory Settled!', res.msg, 'gold');
   };
 
   const handleReleaseColony = (colonyId: string) => {
@@ -369,6 +388,7 @@ export default function App() {
     setGame(res.next);
     playSfx('gavel', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok && res.msg.toLowerCase().includes('passed')) celebrate('UN Resolution Passed!', res.msg, 'sapphire');
   };
 
   const handleProposeUN = (type: UNResolutionType, targetId?: string) => {
@@ -392,11 +412,19 @@ export default function App() {
     notify(res.msg, 'ok');
   };
 
+  const handleMoveReserveToWarehouse = (com: CommodityId) => {
+    const res = moveReserveToWarehouse(game, com);
+    setGame(res.next);
+    playSfx(res.ok ? 'click' : 'alert', game.soundEnabled);
+    notify(res.msg, res.ok ? 'ok' : 'err');
+  };
+
   const handleReleaseStockpile = (com: CommodityId) => {
     const res = releaseStockpile(game, com);
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Reserve Released for Profit!', res.msg, 'gold');
   };
 
   const handleProposePriceDeal = (partnerId: string, com: CommodityId, targetPriceM: number) => {
@@ -404,13 +432,20 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Price Accord Signed!', res.msg, 'gold');
   };
 
   const handleCreateGroup = (name: string, purpose: GroupPurpose, memberIds: string[]) => {
     const res = createGroup(game, name, purpose, memberIds);
+    if (!res.ok || !res.groupId) {
+      playSfx('alert', game.soundEnabled);
+      notify(res.msg, 'err');
+      return undefined;
+    }
     setGame(res.next);
-    playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
-    notify(res.msg, res.ok ? 'ok' : 'err');
+    playSfx('deal', game.soundEnabled);
+    notify(res.msg, 'ok');
+    celebrate('New Group Formed!', `"${name.trim()}" is live with ${memberIds.length + 1} nations.`, 'sapphire');
     return res.groupId;
   };
 
@@ -432,6 +467,7 @@ export default function App() {
     setGame(res.next);
     playSfx(res.ok ? 'deal' : 'alert', game.soundEnabled);
     notify(res.msg, res.ok ? 'ok' : 'err');
+    if (res.ok) celebrate('Group Accord Ratified!', deal.title, 'gold');
   };
 
   const navItems: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof Globe2; badge?: number }> = [
@@ -487,7 +523,16 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setGuideOpen(true)}
+            onClick={() => openGuideModal('qa')}
+            className="md:hidden inline-flex items-center gap-1 px-2.5 h-9 rounded-md bg-[#162338] border border-[#263854] text-[#60A5FA] text-xs font-medium cursor-pointer"
+            aria-label="Open Q&A"
+          >
+            <HelpCircle className="w-4 h-4" />
+            <span>Q&amp;A</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openGuideModal('guide')}
             className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-md bg-[#162338] border border-[#263854] text-[#FBBF24] cursor-pointer"
             aria-label="Game Guide"
           >
@@ -548,7 +593,15 @@ export default function App() {
         <div className="flex items-center gap-3 text-[11px] shrink-0">
           <button
             type="button"
-            onClick={() => setGuideOpen(true)}
+            onClick={() => openGuideModal('qa')}
+            className="hidden md:inline-flex items-center gap-1 text-[#60A5FA] hover:text-[#93C5FD] whitespace-nowrap cursor-pointer font-medium"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+            <span>Q&amp;A</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openGuideModal('guide')}
             className="hidden md:inline-flex items-center gap-1 text-[#FBBF24] hover:text-[#FDE68A] whitespace-nowrap cursor-pointer"
           >
             <BookOpen className="w-3.5 h-3.5" />
@@ -624,34 +677,40 @@ export default function App() {
         )}
 
         {activeTab === 'ECONOMY' && (
-          <EconomyPanel
-            state={game}
-            onBuildFactory={handleBuildFactory}
-            onDownsizeFactory={handleDownsizeFactory}
-            onUpdatePolicy={handleUpdatePolicy}
-            onAcceptTrade={handleAcceptTrade}
-            onRejectTrade={handleRejectTrade}
-            onSendManualTrade={handleSendManualTrade}
-            onSetWithholdPct={handleSetWithholdPct}
-            onReleaseStockpile={handleReleaseStockpile}
-            onProposePriceDeal={handleProposePriceDeal}
-            onOpenGdpBreakdown={() => setGdpModalOpen(true)}
-          />
+          <div key="tab-economy" className="h-full animate-panel-in">
+            <EconomyPanel
+              state={game}
+              onBuildFactory={handleBuildFactory}
+              onDownsizeFactory={handleDownsizeFactory}
+              onUpdatePolicy={handleUpdatePolicy}
+              onAcceptTrade={handleAcceptTrade}
+              onRejectTrade={handleRejectTrade}
+              onSendManualTrade={handleSendManualTrade}
+              onSetWithholdPct={handleSetWithholdPct}
+              onMoveReserveToWarehouse={handleMoveReserveToWarehouse}
+              onReleaseStockpile={handleReleaseStockpile}
+              onProposePriceDeal={handleProposePriceDeal}
+              onOpenGdpBreakdown={() => setGdpModalOpen(true)}
+              onOpenSummitWith={(partnerId) => handleStartVisit(partnerId)}
+            />
+          </div>
         )}
 
         {activeTab === 'DEFENSE' && (
-          <DefensePanel
-            state={game}
-            onProduceWeapon={handleProduceWeapon}
-            onBuyWeapons={handleBuyWeapons}
-            onSellWeapons={handleSellWeapons}
-            onTriggerProxyWar={handleTriggerProxyWar}
-            onWarTactic={handleWarTactic}
-            onPeaceTreaty={handlePeaceTreaty}
-            onDeclareWar={handleDeclareWar}
-            onResearchTech={handleResearchTech}
-            onReleaseColony={handleReleaseColony}
-          />
+          <div key="tab-defense" className="h-full animate-panel-in">
+            <DefensePanel
+              state={game}
+              onProduceWeapon={handleProduceWeapon}
+              onBuyWeapons={handleBuyWeapons}
+              onSellWeapons={handleSellWeapons}
+              onTriggerProxyWar={handleTriggerProxyWar}
+              onWarTactic={handleWarTactic}
+              onPeaceTreaty={handlePeaceTreaty}
+              onDeclareWar={handleDeclareWar}
+              onResearchTech={handleResearchTech}
+              onReleaseColony={handleReleaseColony}
+            />
+          </div>
         )}
 
         {activeTab === 'DIPLOMACY' && (
@@ -671,14 +730,16 @@ export default function App() {
         )}
 
         {activeTab === 'GROUPS' && (
-          <GroupsPanel
-            state={game}
-            onCreateGroup={handleCreateGroup}
-            onUpdateMembers={handleUpdateGroupMembers}
-            onDeleteGroup={handleDeleteGroup}
-            onAppendMessage={handleAppendGroupMsg}
-            onRatifyDeal={handleRatifyGroupDeal}
-          />
+          <div key="tab-groups" className="h-full animate-panel-in">
+            <GroupsPanel
+              state={game}
+              onCreateGroup={handleCreateGroup}
+              onUpdateMembers={handleUpdateGroupMembers}
+              onDeleteGroup={handleDeleteGroup}
+              onAppendMessage={handleAppendGroupMsg}
+              onRatifyDeal={handleRatifyGroupDeal}
+            />
+          </div>
         )}
 
         {activeTab === 'UN' && (
@@ -764,7 +825,14 @@ export default function App() {
 
       <VictoryTermsModal state={game} onResolve={handleResolveVictory} />
 
-      <GameGuideModal open={guideOpen} language={game.language} onClose={() => setGuideOpen(false)} />
+      <CelebrationBanner celebration={celebration} onDismiss={() => setCelebration(null)} />
+
+      <GameGuideModal
+        open={guideOpen}
+        language={game.language}
+        initialTab={guideInitialTab}
+        onClose={() => setGuideOpen(false)}
+      />
 
       {/* State Visit Modal (launched from Map Country Dossier) */}
       {visitModalOpen && (

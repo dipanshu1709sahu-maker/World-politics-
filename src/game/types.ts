@@ -90,6 +90,8 @@ export interface SalesRecord {
   commodity?: CommodityId;
   quantity: number;
   unitPriceM: number; // price per unit ($M)
+  goodsValueB?: number; // base goods cost before tariff
+  tariffDutyB?: number; // customs duty amount in $B
   totalValueB: number; // total sale amount ($B)
   tariffPct: number;
 }
@@ -117,6 +119,7 @@ export interface GroupMessage {
   text: string;
   timestamp: string;
   mood?: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  decision?: 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED' | 'NEGOTIATING';
   proposedDeal?: GroupProposedDeal;
   offlineFallback?: boolean;
 }
@@ -154,14 +157,17 @@ export interface EconomyState {
   softPower: number; // 0-100
   approval: number; // 0-100
   population: number; // millions
+  populationGrowthPct?: number; // annual population growth % driving rising demand
   taxRate: number; // 10-45%
   tariffRate: number; // 0-50% default import tariff
   welfarePct: number; // 1-12% of GDP
   rdPct: number; // 0.5-6% of GDP
-  factories: Record<CommodityId, number>; // production capacity units
-  demand: Record<CommodityId, number>; // domestic consumption units
-  stockpiles: Record<CommodityId, number>; // hoarded strategic reserves held back from market
-  withholdPct: Record<CommodityId, number>; // % of surplus supply held back (0-80)
+  factories: Record<CommodityId, number>; // production capacity units produced per quarter
+  demand: Record<CommodityId, number>; // domestic consumption units per quarter
+  warehouse: Record<CommodityId, number>; // REAL physical sellable inventory (deducted on sale!)
+  stockpiles: Record<CommodityId, number>; // Strategic Reserve Vault (locked off-market to tighten supply & boost prices)
+  withholdPct: Record<CommodityId, number>; // % of new quarterly surplus routed into Strategic Reserve Vault (0-80)
+  lastQuarterFlow?: Record<CommodityId, { produced: number; consumed: number; net: number; toWarehouse: number; toReserve: number }>;
 }
 
 export interface Party {
@@ -232,6 +238,9 @@ export interface TradeRequest {
   commodity: CommodityId;
   quantity: number;
   pricePerUnitM: number;
+  goodsValueB?: number;
+  tariffPct?: number;
+  tariffDutyB?: number;
   totalValueB: number;
   status: 'PENDING' | 'ACCEPTED' | 'REJECTED';
   note?: string;
@@ -370,6 +379,7 @@ export interface DiplomacyMessage {
   timestamp: string;
   proposedDeal?: ProposedDeal;
   mood?: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  decision?: 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED' | 'NEGOTIATING';
   offlineFallback?: boolean;
 }
 

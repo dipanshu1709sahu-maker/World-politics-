@@ -67,6 +67,19 @@ export function getRelation(
   );
 }
 
+export function calculateTariffBreakdown(goodsValueB: number, tariffPct: number): {
+  goodsValueB: number;
+  tariffPct: number;
+  tariffDutyB: number;
+  totalWithTariffB: number;
+} {
+  const safeGoods = Number(Math.max(0, goodsValueB).toFixed(2));
+  const safeTariff = clamp(Math.round(tariffPct), 0, 50);
+  const tariffDutyB = Number((safeGoods * (safeTariff / 100)).toFixed(2));
+  const totalWithTariffB = Number((safeGoods + tariffDutyB).toFixed(2));
+  return { goodsValueB: safeGoods, tariffPct: safeTariff, tariffDutyB, totalWithTariffB };
+}
+
 export function computeGlobalSupplyDemand(
   countries: Record<string, Country>,
   wars: ActiveWar[]
@@ -259,27 +272,29 @@ export function generateIncomingTradeRequests(
   );
   if (partners.length === 0) return [];
 
-  // 1. Countries asking to BUY commodities where player has surplus stock!
-  const playerSurpluses = COMMODITIES.filter(
-    (com) => (p.economy.factories[com.id] || 0) - (p.economy.demand[com.id] || 0) >= 4
+  // 1. Countries asking to BUY commodities where player has REAL WAREHOUSE STOCK!
+  const playerSellable = COMMODITIES.filter(
+    (com) => Math.floor(p.economy.warehouse?.[com.id] || 0) >= 4
   );
-  // 2. Countries offering to SELL commodities where player has deficit AND partner has surplus!
+  // 2. Countries offering to SELL commodities where player has deficit AND partner has REAL WAREHOUSE STOCK!
   const playerDeficits = COMMODITIES.filter(
-    (com) => (p.economy.demand[com.id] || 0) - (p.economy.factories[com.id] || 0) >= 3
+    (com) => (p.economy.demand[com.id] || 0) >= (p.economy.factories[com.id] || 0) * 0.85
   );
 
   for (let i = 0; i < count; i++) {
-    const wantToBuy = (i % 2 === 0 && playerSurpluses.length > 0) || playerDeficits.length === 0;
-    if (wantToBuy && playerSurpluses.length > 0) {
-      const com = playerSurpluses[Math.floor(Math.random() * playerSurpluses.length)];
+    const wantToBuy = (i % 2 === 0 && playerSellable.length > 0) || playerDeficits.length === 0;
+    if (wantToBuy && playerSellable.length > 0) {
+      const com = playerSellable[Math.floor(Math.random() * playerSellable.length)];
       const buyers = partners
         .filter((c) => (c.economy.demand[com.id] || 0) > (c.economy.factories[com.id] || 0))
         .sort(() => Math.random() - 0.5);
       const partner = buyers[0] || partners[Math.floor(Math.random() * partners.length)];
-      const maxVol = Math.max(3, Math.floor(((p.economy.factories[com.id] || 0) - (p.economy.demand[com.id] || 0)) * 0.45));
-      const qty = clamp(Math.round(3 + Math.random() * Math.min(14, maxVol)), 3, 18);
+      const whStock = Math.floor(p.economy.warehouse?.[com.id] || 0);
+      const qty = clamp(Math.round(3 + Math.random() * Math.min(14, Math.max(3, Math.floor(whStock * 0.5)))), 3, Math.min(18, whStock));
       const priceM = Number((market.prices[com.id] * (0.94 + Math.random() * 0.14)).toFixed(1));
-      const totalValueB = Number(((qty * priceM) / 1000 * 1.6).toFixed(2));
+      const rawGoodsB = Number(Math.max(0.8, (qty * priceM) / 1000 * 1.6).toFixed(2));
+      const rel = getRelation(relations, p.id, partner.id);
+      const tb = calculateTariffBreakdown(rawGoodsB, rel.tariff);
       reqs.push({
         id: uid('tr'),
         turn,
@@ -289,20 +304,26 @@ export function generateIncomingTradeRequests(
         commodity: com.id,
         quantity: qty,
         pricePerUnitM: priceM,
-        totalValueB: Math.max(0.8, totalValueB),
+        goodsValueB: tb.goodsValueB,
+        tariffPct: tb.tariffPct,
+        tariffDutyB: tb.tariffDutyB,
+        totalValueB: tb.goodsValueB, // Exporter receives goods value; buyer pays duty to their customs
         status: 'PENDING',
-        note: `${partner.name} needs ${qty} ${com.unit} of ${com.name}.`,
+        note: `${partner.name} needs ${qty} ${com.unit} of ${com.name} (tariff ${tb.tariffPct}% = $${tb.tariffDutyB}B customs).`,
       });
     } else if (playerDeficits.length > 0) {
       const com = playerDeficits[Math.floor(Math.random() * playerDeficits.length)];
       const sellers = partners
-        .filter((c) => (c.economy.factories[com.id] || 0) - (c.economy.demand[com.id] || 0) >= 3)
+        .filter((c) => Math.floor(c.economy.warehouse?.[com.id] || 0) >= 4)
         .sort(() => Math.random() - 0.5);
       const partner = sellers[0];
       if (!partner) continue;
-      const qty = clamp(Math.round(3 + Math.random() * 10), 3, 14);
+      const pStock = Math.floor(partner.economy.warehouse?.[com.id] || 0);
+      const qty = clamp(Math.round(3 + Math.random() * Math.min(10, pStock - 2)), 3, Math.min(14, pStock));
       const priceM = Number((market.prices[com.id] * (0.92 + Math.random() * 0.1)).toFixed(1));
-      const totalValueB = Number(((qty * priceM) / 1000 * 1.4).toFixed(2));
+      const rawGoodsB = Number(Math.max(0.7, (qty * priceM) / 1000 * 1.4).toFixed(2));
+      const rel = getRelation(relations, p.id, partner.id);
+      const tb = calculateTariffBreakdown(rawGoodsB, rel.tariff);
       reqs.push({
         id: uid('tr'),
         turn,
@@ -312,9 +333,12 @@ export function generateIncomingTradeRequests(
         commodity: com.id,
         quantity: qty,
         pricePerUnitM: priceM,
-        totalValueB: Math.max(0.7, totalValueB),
+        goodsValueB: tb.goodsValueB,
+        tariffPct: tb.tariffPct,
+        tariffDutyB: tb.tariffDutyB,
+        totalValueB: tb.totalWithTariffB, // Importer pays goods + tariff duty
         status: 'PENDING',
-        note: `${partner.name} offers surplus ${com.name} stock.`,
+        note: `${partner.name} offers ${qty} ${com.name} from warehouse (${tb.tariffPct}% import tariff = $${tb.tariffDutyB}B).`,
       });
     }
   }
@@ -577,11 +601,20 @@ export function loadGame(): GameState | null {
         if (!parsed.countries[id].unlockedTechs) parsed.countries[id].unlockedTechs = getStartingTechs(id);
         if (parsed.countries[id].researchPoints === undefined) parsed.countries[id].researchPoints = 20;
         if (parsed.countries[id].colonyOf === undefined) parsed.countries[id].colonyOf = null;
+        if (!parsed.countries[id].economy.warehouse) {
+          parsed.countries[id].economy.warehouse = { ...c.economy.warehouse };
+        }
         if (!parsed.countries[id].economy.stockpiles) {
           parsed.countries[id].economy.stockpiles = { ...c.economy.stockpiles };
         }
         if (!parsed.countries[id].economy.withholdPct) {
           parsed.countries[id].economy.withholdPct = { ...c.economy.withholdPct };
+        }
+        if (!parsed.countries[id].economy.lastQuarterFlow) {
+          parsed.countries[id].economy.lastQuarterFlow = { ...c.economy.lastQuarterFlow! };
+        }
+        if (parsed.countries[id].economy.populationGrowthPct === undefined) {
+          parsed.countries[id].economy.populationGrowthPct = c.economy.populationGrowthPct ?? 0.6;
         }
       }
     }
@@ -759,8 +792,31 @@ export function setWithholdPct(
     ok: true,
     msg:
       clamped > 0
-        ? `Holding back ${clamped}% of ${com.name} surplus. Global rate is now $${newPrice}M/unit.`
-        : `Releasing full ${com.name} surplus to market. Global rate is $${newPrice}M/unit.`,
+        ? `Strategic Reserve Lock set to ${clamped}% for ${com.name}. New quarterly surplus will be locked off-market (rate now $${newPrice}M/unit).`
+        : `Reserve Lock turned off for ${com.name}. Full quarterly surplus goes straight to sellable warehouse ($${newPrice}M/unit).`,
+  };
+}
+
+export function moveReserveToWarehouse(
+  state: GameState,
+  commodity: CommodityId
+): { next: GameState; ok: boolean; msg: string } {
+  const next = cloneState(state);
+  const p = next.countries[next.playerCountryId];
+  const com = COMMODITY_MAP[commodity];
+  const locked = Math.floor(p.economy.stockpiles[commodity] || 0);
+  if (locked < 1) {
+    return { next: state, ok: false, msg: `Strategic Reserve Vault has 0 ${com.name} units to unlock.` };
+  }
+  const moveQty = Math.max(1, Math.round(locked * 0.5));
+  p.economy.stockpiles[commodity] = Math.max(0, locked - moveQty);
+  p.economy.warehouse[commodity] = Math.min(999, Math.floor(p.economy.warehouse[commodity] || 0) + moveQty);
+  p.economy.withholdPct[commodity] = 0;
+  refreshMarketSnapshot(next);
+  return {
+    next,
+    ok: true,
+    msg: `Unlocked ${moveQty} ${com.name} from Strategic Reserve into your Warehouse (ready to sell!).`,
   };
 }
 
@@ -773,7 +829,7 @@ export function releaseStockpile(
   const com = COMMODITY_MAP[commodity];
   const reserve = Math.floor(p.economy.stockpiles[commodity] || 0);
   if (reserve < 2) {
-    return { next: state, ok: false, msg: `No ${com.name} reserve in stockpile to release yet.` };
+    return { next: state, ok: false, msg: `No ${com.name} reserve in Strategic Vault to sell yet.` };
   }
   const sellUnits = Math.max(2, Math.round(reserve * 0.5));
   const priceM = next.market.prices[commodity];
@@ -794,20 +850,22 @@ export function releaseStockpile(
     commodity,
     quantity: sellUnits,
     unitPriceM: priceM,
+    goodsValueB: revenueB,
+    tariffDutyB: 0,
     totalValueB: revenueB,
     tariffPct: 0,
   });
   pushNews(
     next,
     'MARKET',
-    `${p.name} Releases ${sellUnits} ${com.name} From Strategic Stockpile`,
+    `${p.name} Releases ${sellUnits} ${com.name} From Strategic Reserve`,
     `Cash earned: +$${revenueB}B. Global rate eased to $${next.market.prices[commodity]}M/unit.`,
     [p.id]
   );
   return {
     next,
     ok: true,
-    msg: `Sold ${sellUnits} ${com.name} from reserve (+$${revenueB}B). Global price eased to $${next.market.prices[commodity]}M.`,
+    msg: `Sold ${sellUnits} ${com.name} from Reserve Vault (+$${revenueB}B). Global price eased to $${next.market.prices[commodity]}M.`,
   };
 }
 
@@ -1021,31 +1079,49 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
   const partner = next.countries[req.partnerId];
   if (!partner) return { next: state, ok: false, msg: 'Partner not found.' };
   const com = COMMODITY_MAP[req.commodity];
+  const relUsed = getRelation(next.relations, p.id, partner.id);
+  const baseGoodsB = req.goodsValueB ?? req.totalValueB;
+  const tb = calculateTariffBreakdown(baseGoodsB, req.tariffPct ?? relUsed.tariff);
 
   if (req.kind === 'BUY_FROM_PLAYER') {
-    const mySurplus = (p.economy.factories[req.commodity] || 0) - (p.economy.demand[req.commodity] || 0);
-    if (mySurplus < 1) {
-      return { next: state, ok: false, msg: `Not enough ${com.name} surplus to sell. Build more factories first!` };
+    const whAvail = Math.floor(p.economy.warehouse?.[req.commodity] || 0);
+    if (whAvail < req.quantity) {
+      return {
+        next: state,
+        ok: false,
+        msg: `Warehouse only has ${whAvail} ${com.name} (need ${req.quantity}). Wait for next quarter production or unlock Strategic Reserve!`,
+      };
     }
-    p.economy.treasury = Number((p.economy.treasury + req.totalValueB).toFixed(1));
-    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - req.totalValueB).toFixed(1)));
+    // REAL WAREHOUSE DEDUCTION — cannot sell the same stock twice!
+    p.economy.warehouse[req.commodity] = Math.max(0, whAvail - req.quantity);
+    partner.economy.warehouse[req.commodity] = Math.min(999, Math.floor(partner.economy.warehouse?.[req.commodity] || 0) + req.quantity);
+    p.economy.treasury = Number((p.economy.treasury + tb.goodsValueB).toFixed(1));
+    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - tb.goodsValueB).toFixed(1)));
     next.tradeRoutes.unshift({
       id: uid('contract'),
       sellerId: p.id,
       buyerId: partner.id,
       commodity: req.commodity,
       volume: req.quantity,
-      valueB: req.totalValueB,
-      tariffPct: getRelation(next.relations, p.id, partner.id).tariff,
-      isPactBoosted: getRelation(next.relations, p.id, partner.id).treaties.includes('TRADE_PACT'),
+      valueB: tb.goodsValueB,
+      tariffPct: tb.tariffPct,
+      isPactBoosted: relUsed.treaties.includes('TRADE_PACT'),
       manualContract: true,
     });
   } else {
-    if (p.economy.treasury < req.totalValueB) {
-      return { next: state, ok: false, msg: `Need $${req.totalValueB}B in treasury to accept this import.` };
+    const partnerWh = Math.floor(partner.economy.warehouse?.[req.commodity] || 0);
+    if (partnerWh < req.quantity) {
+      return { next: state, ok: false, msg: `${partner.name}'s warehouse ran out of ${com.name} (only ${partnerWh} left).` };
     }
-    p.economy.treasury = Number((p.economy.treasury - req.totalValueB).toFixed(1));
-    partner.economy.treasury = Number((partner.economy.treasury + req.totalValueB).toFixed(1));
+    if (p.economy.treasury < tb.totalWithTariffB) {
+      return { next: state, ok: false, msg: `Need $${tb.totalWithTariffB}B (goods $${tb.goodsValueB}B + ${tb.tariffPct}% tariff $${tb.tariffDutyB}B).` };
+    }
+    // Deduct from seller warehouse, add to player warehouse!
+    partner.economy.warehouse[req.commodity] = Math.max(0, partnerWh - req.quantity);
+    p.economy.warehouse[req.commodity] = Math.min(999, Math.floor(p.economy.warehouse?.[req.commodity] || 0) + req.quantity);
+    // Player pays goods to seller; tariff duty goes into player's customs treasury (net cost = goods, shown transparently)
+    p.economy.treasury = Number((p.economy.treasury - tb.goodsValueB).toFixed(1));
+    partner.economy.treasury = Number((partner.economy.treasury + tb.goodsValueB).toFixed(1));
     p.economy.happiness = clamp(Number((p.economy.happiness + 0.6).toFixed(1)), 5, 100);
     next.tradeRoutes.unshift({
       id: uid('contract'),
@@ -1053,15 +1129,14 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
       buyerId: p.id,
       commodity: req.commodity,
       volume: req.quantity,
-      valueB: req.totalValueB,
-      tariffPct: getRelation(next.relations, p.id, partner.id).tariff,
-      isPactBoosted: getRelation(next.relations, p.id, partner.id).treaties.includes('TRADE_PACT'),
+      valueB: tb.goodsValueB,
+      tariffPct: tb.tariffPct,
+      isPactBoosted: relUsed.treaties.includes('TRADE_PACT'),
       manualContract: true,
     });
   }
 
   req.status = 'ACCEPTED';
-  const relUsed = getRelation(next.relations, p.id, partner.id);
   recordSale(next, {
     sellerId: req.kind === 'BUY_FROM_PLAYER' ? p.id : partner.id,
     buyerId: req.kind === 'BUY_FROM_PLAYER' ? partner.id : p.id,
@@ -1070,8 +1145,10 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
     commodity: req.commodity,
     quantity: req.quantity,
     unitPriceM: req.pricePerUnitM,
-    totalValueB: req.totalValueB,
-    tariffPct: relUsed.tariff,
+    goodsValueB: tb.goodsValueB,
+    tariffDutyB: tb.tariffDutyB,
+    totalValueB: req.kind === 'BUY_FROM_PLAYER' ? tb.goodsValueB : tb.totalWithTariffB,
+    tariffPct: tb.tariffPct,
   });
   adjustRelation(next.relations, p.id, partner.id, 5);
   pushNews(
@@ -1080,7 +1157,7 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
     req.kind === 'BUY_FROM_PLAYER'
       ? `${p.name} Exports ${req.quantity} ${com.name} to ${partner.name}`
       : `${p.name} Imports ${req.quantity} ${com.name} from ${partner.name}`,
-    `Signed bilateral contract worth $${req.totalValueB}B.`,
+    `Goods $${tb.goodsValueB}B · Tariff ${tb.tariffPct}% ($${tb.tariffDutyB}B customs). Warehouse updated!`,
     [p.id, partner.id]
   );
   return {
@@ -1088,8 +1165,8 @@ export function acceptTradeRequest(state: GameState, requestId: string): { next:
     ok: true,
     msg:
       req.kind === 'BUY_FROM_PLAYER'
-        ? `Sold ${req.quantity} ${com.name} to ${partner.name} (+$${req.totalValueB}B).`
-        : `Bought ${req.quantity} ${com.name} from ${partner.name} (-$${req.totalValueB}B).`,
+        ? `Sold ${req.quantity} ${com.name} from Warehouse (+$${tb.goodsValueB}B). Buyer pays $${tb.tariffDutyB}B (${tb.tariffPct}%) duty. Stock left: ${p.economy.warehouse[req.commodity]}.`
+        : `Imported +${req.quantity} ${com.name} to Warehouse. Paid $${tb.goodsValueB}B (Tariff ${tb.tariffPct}% = $${tb.tariffDutyB}B collected in customs).`,
   };
 }
 
@@ -1118,27 +1195,39 @@ export function sendManualTradeRequest(
   }
 
   const priceM = next.market.prices[commodity];
-  const totalValueB = Number(Math.max(0.6, (quantity * priceM) / 1000 * 1.5).toFixed(2));
+  const rawGoodsB = Number(Math.max(0.6, (quantity * priceM) / 1000 * 1.5).toFixed(2));
+  const tb = calculateTariffBreakdown(rawGoodsB, rel.tariff);
 
   if (mode === 'SELL') {
-    const mySurplus = (p.economy.factories[commodity] || 0) - (p.economy.demand[commodity] || 0);
-    if (mySurplus < 2) {
-      return { next: state, ok: false, msg: `You have no surplus ${com.name} to sell (output ${p.economy.factories[commodity]}, domestic use ${p.economy.demand[commodity]}).` };
+    const whAvail = Math.floor(p.economy.warehouse?.[commodity] || 0);
+    if (whAvail < quantity) {
+      return {
+        next: state,
+        ok: false,
+        msg: `Warehouse only holds ${whAvail} ${com.name} (trying to sell ${quantity}). Wait for next quarter production or unlock Reserve Vault!`,
+      };
     }
-    const acceptChance = 55 + rel.score * 0.5 - rel.tariff * 0.8 + (partner.economy.demand[commodity] > partner.economy.factories[commodity] ? 25 : -20);
+    const acceptChance = 55 + rel.score * 0.5 - rel.tariff * 0.9 + (partner.economy.demand[commodity] > partner.economy.factories[commodity] ? 25 : -22);
     if (acceptChance < 30) {
-      return { next: state, ok: false, msg: `${partner.name} declined to buy ${com.name} right now (low bond or no demand).` };
+      return {
+        next: state,
+        ok: false,
+        msg: `${partner.name} declined to buy ${com.name} (high ${tb.tariffPct}% tariff = $${tb.tariffDutyB}B duty, low bond, or enough stock).`,
+      };
     }
-    p.economy.treasury = Number((p.economy.treasury + totalValueB).toFixed(1));
-    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - totalValueB).toFixed(1)));
+    // REAL DEDUCTION from seller warehouse -> credit buyer warehouse!
+    p.economy.warehouse[commodity] = Math.max(0, whAvail - quantity);
+    partner.economy.warehouse[commodity] = Math.min(999, Math.floor(partner.economy.warehouse?.[commodity] || 0) + quantity);
+    p.economy.treasury = Number((p.economy.treasury + tb.goodsValueB).toFixed(1));
+    partner.economy.treasury = Math.max(0, Number((partner.economy.treasury - tb.goodsValueB).toFixed(1)));
     next.tradeRoutes.unshift({
       id: uid('contract'),
       sellerId: p.id,
       buyerId: partner.id,
       commodity,
       volume: quantity,
-      valueB: totalValueB,
-      tariffPct: rel.tariff,
+      valueB: tb.goodsValueB,
+      tariffPct: tb.tariffPct,
       isPactBoosted: rel.treaties.includes('TRADE_PACT'),
       manualContract: true,
     });
@@ -1151,24 +1240,41 @@ export function sendManualTradeRequest(
       commodity,
       quantity,
       unitPriceM: priceM,
-      totalValueB,
-      tariffPct: rel.tariff,
+      goodsValueB: tb.goodsValueB,
+      tariffDutyB: tb.tariffDutyB,
+      totalValueB: tb.goodsValueB,
+      tariffPct: tb.tariffPct,
     });
-    pushNews(next, 'TRADE', `${p.name} Closes Manual Export Deal with ${partner.name}`, `Sold ${quantity} ${com.name} for $${totalValueB}B.`, [p.id, partner.id]);
-    return { next, ok: true, msg: `${partner.name} accepted! Exported ${quantity} ${com.name} (+$${totalValueB}B).` };
+    pushNews(next, 'TRADE', `${p.name} Exports ${quantity} ${com.name} to ${partner.name}`, `Goods $${tb.goodsValueB}B · Tariff ${tb.tariffPct}% ($${tb.tariffDutyB}B). Remaining stock: ${p.economy.warehouse[commodity]}.`, [p.id, partner.id]);
+    return {
+      next,
+      ok: true,
+      msg: `Sold ${quantity} ${com.name} (+$${tb.goodsValueB}B). Tariff ${tb.tariffPct}% = $${tb.tariffDutyB}B. Left in Warehouse: ${p.economy.warehouse[commodity]}.`,
+    };
   } else {
-    const partnerSurplus = (partner.economy.factories[commodity] || 0) - (partner.economy.demand[commodity] || 0);
-    if (partnerSurplus < 1) {
-      return { next: state, ok: false, msg: `${partner.name} does not have surplus ${com.name} stock to sell.` };
+    const partnerWh = Math.floor(partner.economy.warehouse?.[commodity] || 0);
+    if (partnerWh < quantity) {
+      return {
+        next: state,
+        ok: false,
+        msg: `${partner.name}'s warehouse only has ${partnerWh} ${com.name} available (need ${quantity}).`,
+      };
     }
-    if (p.economy.treasury < totalValueB) {
-      return { next: state, ok: false, msg: `Need $${totalValueB}B in treasury.` };
+    if (p.economy.treasury < tb.totalWithTariffB) {
+      return {
+        next: state,
+        ok: false,
+        msg: `Need $${tb.totalWithTariffB}B (goods $${tb.goodsValueB}B + ${tb.tariffPct}% tariff $${tb.tariffDutyB}B).`,
+      };
     }
     if (rel.score < -35) {
-      return { next: state, ok: false, msg: `${partner.name} refuses to sell ${com.name} due to hostile relations.` };
+      return { next: state, ok: false, msg: `${partner.name} refuses to sell ${com.name} due to hostile relations (${rel.score}).` };
     }
-    p.economy.treasury = Number((p.economy.treasury - totalValueB).toFixed(1));
-    partner.economy.treasury = Number((partner.economy.treasury + totalValueB).toFixed(1));
+    // REAL DEDUCTION from seller warehouse -> credit player warehouse!
+    partner.economy.warehouse[commodity] = Math.max(0, partnerWh - quantity);
+    p.economy.warehouse[commodity] = Math.min(999, Math.floor(p.economy.warehouse?.[commodity] || 0) + quantity);
+    p.economy.treasury = Number((p.economy.treasury - tb.goodsValueB).toFixed(1));
+    partner.economy.treasury = Number((partner.economy.treasury + tb.goodsValueB).toFixed(1));
     p.economy.happiness = clamp(Number((p.economy.happiness + 0.5).toFixed(1)), 5, 100);
     next.tradeRoutes.unshift({
       id: uid('contract'),
@@ -1176,8 +1282,8 @@ export function sendManualTradeRequest(
       buyerId: p.id,
       commodity,
       volume: quantity,
-      valueB: totalValueB,
-      tariffPct: rel.tariff,
+      valueB: tb.goodsValueB,
+      tariffPct: tb.tariffPct,
       isPactBoosted: rel.treaties.includes('TRADE_PACT'),
       manualContract: true,
     });
@@ -1190,11 +1296,17 @@ export function sendManualTradeRequest(
       commodity,
       quantity,
       unitPriceM: priceM,
-      totalValueB,
-      tariffPct: rel.tariff,
+      goodsValueB: tb.goodsValueB,
+      tariffDutyB: tb.tariffDutyB,
+      totalValueB: tb.totalWithTariffB,
+      tariffPct: tb.tariffPct,
     });
-    pushNews(next, 'TRADE', `${p.name} Purchases ${com.name} From ${partner.name}`, `Imported ${quantity} units for $${totalValueB}B.`, [p.id, partner.id]);
-    return { next, ok: true, msg: `${partner.name} sold you ${quantity} ${com.name} (-$${totalValueB}B).` };
+    pushNews(next, 'TRADE', `${p.name} Buys ${quantity} ${com.name} From ${partner.name}`, `Goods $${tb.goodsValueB}B · Import Tariff ${tb.tariffPct}% ($${tb.tariffDutyB}B customs).`, [p.id, partner.id]);
+    return {
+      next,
+      ok: true,
+      msg: `Bought +${quantity} ${com.name} into Warehouse! Goods: $${tb.goodsValueB}B · Tariff ${tb.tariffPct}% ($${tb.tariffDutyB}B customs).`,
+    };
   }
 }
 
@@ -2234,25 +2346,48 @@ export function advanceTurn(state: GameState): GameState {
     next.election.campaignActionsUsedThisYear = 0;
   }
 
-  // 1. Prune expired price deals & simulate AI strategic stockpiling (hoarding vs releasing)
+  // 1. Prune expired price deals & run REAL quarterly factory production into Warehouse + Strategic Reserve Vault
   next.priceDeals = (next.priceDeals || []).filter((d) => d.expiresTurn >= next.turn);
+  const activeWarCountries = new Set<string>();
+  for (const w of next.wars) {
+    activeWarCountries.add(w.attackerId);
+    activeWarCountries.add(w.defenderId);
+  }
   for (const c of Object.values(next.countries)) {
+    const atWar = activeWarCountries.has(c.id);
+    if (!c.economy.warehouse) c.economy.warehouse = {} as Record<CommodityId, number>;
+    if (!c.economy.stockpiles) c.economy.stockpiles = {} as Record<CommodityId, number>;
+    if (!c.economy.lastQuarterFlow) c.economy.lastQuarterFlow = {} as NonNullable<Country['economy']['lastQuarterFlow']>;
+
     for (const com of COMMODITIES) {
-      const surp = Math.max(0, (c.economy.factories[com.id] || 0) - (c.economy.demand[com.id] || 0));
-      const holdPct = c.economy.withholdPct?.[com.id] || 0;
-      if (surp > 0 && holdPct > 0) {
-        c.economy.stockpiles[com.id] = Math.min(250, Math.round((c.economy.stockpiles[com.id] || 0) + surp * (holdPct / 100) * 0.35));
+      const produced = Math.round((c.economy.factories[com.id] || 0) * (atWar && com.id !== 'defense_tech' ? 0.78 : 1));
+      const consumed = Math.round((c.economy.demand[com.id] || 0) * (atWar && (com.id === 'defense_tech' || com.id === 'oil_gas') ? 1.35 : 1));
+      const net = produced - consumed;
+      const holdPct = clamp(c.economy.withholdPct?.[com.id] || 0, 0, 80);
+
+      let toWarehouse = 0;
+      let toReserve = 0;
+      if (net > 0) {
+        toReserve = Math.round(net * (holdPct / 100));
+        toWarehouse = net - toReserve;
+        c.economy.warehouse[com.id] = Math.min(999, Math.floor(c.economy.warehouse[com.id] || 0) + toWarehouse);
+        c.economy.stockpiles[com.id] = Math.min(999, Math.floor(c.economy.stockpiles[com.id] || 0) + toReserve);
+      } else if (net < 0) {
+        // Domestic shortfall pulls from warehouse stock
+        c.economy.warehouse[com.id] = Math.max(0, Math.floor(c.economy.warehouse[com.id] || 0) + net);
       }
-      // Major AI producers hoard when rates dip low, and release stock when prices spike!
-      if (c.id !== next.playerCountryId && surp >= 12) {
+      c.economy.lastQuarterFlow[com.id] = { produced, consumed, net, toWarehouse, toReserve };
+
+      // Major AI producers lock surplus into reserve vault when rates dip low, and release when prices spike!
+      if (c.id !== next.playerCountryId && net >= 12) {
         const curPrice = next.market.prices[com.id];
         if (curPrice < com.basePrice * 0.88 && holdPct < 45 && Math.random() < 0.25) {
           c.economy.withholdPct[com.id] = Math.min(50, holdPct + 15);
           pushNews(
             next,
             'MARKET',
-            `${c.name} Withholds ${com.name} Supply`,
-            `${c.name} stockpiles surplus to lift falling global ${com.name} prices.`,
+            `${c.name} Locks ${c.economy.withholdPct[com.id]}% of ${com.name} in Reserve`,
+            `${c.name} withholds surplus to lift falling global ${com.name} prices.`,
             [c.id]
           );
         } else if (curPrice > com.basePrice * 1.4 && holdPct > 0 && Math.random() < 0.3) {
@@ -2399,10 +2534,17 @@ export function advanceTurn(state: GameState): GameState {
       e.treasury -= COMMODITY_MAP[randCom].factoryCost * 0.5;
     }
 
-    if (next.quarter === 1) {
-      for (const com of COMMODITIES) {
-        e.demand[com.id] = Number((e.demand[com.id] * (1 + Math.max(0.005, e.gdpGrowth / 220))).toFixed(1));
-      }
+    // REAL Population Growth -> Drives rising domestic DEMAND every single quarter!
+    const popRate = e.populationGrowthPct ?? 0.6;
+    const popFactor = 1 + popRate / 400; // quarterly compound population change
+    e.population = Number(Math.max(1, e.population * popFactor).toFixed(2));
+    const popDemandPush = Math.max(0, popRate * 0.8) / 400;
+    const gdpDemandPush = Math.max(0, e.gdpGrowth * 0.35) / 400;
+    for (const com of COMMODITIES) {
+      // Essential goods (grain, oil_gas, pharma, textiles) scale faster with population
+      const essentialMult = ['grain', 'oil_gas', 'pharma', 'textiles'].includes(com.id) ? 1.35 : 0.9;
+      const dGrowth = 1 + Math.max(0.0005, (popDemandPush * essentialMult) + gdpDemandPush);
+      e.demand[com.id] = Number(Math.min(450, (e.demand[com.id] || 1) * dGrowth).toFixed(1));
     }
   }
 

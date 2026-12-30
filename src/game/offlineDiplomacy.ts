@@ -1,56 +1,91 @@
-import { BilateralRelation, CommodityId, Country, CountryGroup, GroupProposedDeal, ProposedDeal, WeaponType } from './types';
+import {
+  BilateralRelation,
+  CommodityId,
+  Country,
+  CountryGroup,
+  DiplomacyMessage,
+  GroupProposedDeal,
+  ProposedDeal,
+  WeaponType,
+} from './types';
 import { COMMODITY_MAP, WEAPON_CATALOG } from './worldData';
-import { uid } from './simulation';
+import { calculateTariffBreakdown, uid } from './simulation';
+
+export type DiplomacyDecision = 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED' | 'NEGOTIATING';
 
 export interface OfflineSummitResult {
   reply: string;
   mood: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  decision: DiplomacyDecision;
   relationDelta: number;
   deal?: ProposedDeal;
 }
 
 function detectHinglish(text: string): boolean {
   if (/[\u0900-\u097F]/.test(text)) return true;
-  return /\b(aap|hum|ham|desh|karo|karna|chahiye|chahie|dosti|shanti|hathiyar|vyapar|saman|paise|madad|samjhota|kar|do|hai|nhi|nahi|kyu|kaise|batao|banao|kharid|bech|sath)\b/i.test(
+  return /\b(aap|hum|ham|desh|karo|karna|chahiye|chahie|dosti|shanti|hathiyar|vyapar|saman|paise|madad|samjhota|kar|do|hai|nhi|nahi|kyu|kaise|batao|banao|kharid|bech|sath|badle|dunga|denge|maan|raazi)\b/i.test(
     text
   );
 }
 
-/**
- * Deterministic in-app bilateral negotiation responder used automatically
- * inside standalone APKs or offline environments when no Express server
- * is reachable at /api/diplomacy/talk.
- */
+function hasConcessionOffer(text: string): boolean {
+  return /\b(invest|investment|aid|billion|offer|exchange|in return|mutual|support|un vote|discount|compromise|joint|guarantee|both sides|benefit|concession|badle|nivesh|madad|sahyog|fayda|dono|milkar|promise|deal)\b/i.test(
+    text
+  );
+}
+
+function getSurplus(country: Country, com: CommodityId): number {
+  return Math.round((country.economy.factories[com] || 0) - (country.economy.demand[com] || 0));
+}
+
 export function runOfflineSummitReply(
   userMessage: string,
   player: Country,
   partner: Country,
   relation: BilateralRelation,
-  language: 'en' | 'hi'
+  language: 'en' | 'hi',
+  history: DiplomacyMessage[] = []
 ): OfflineSummitResult {
   const lower = userMessage.toLowerCase();
   const useHi = language === 'hi' || detectHinglish(userMessage);
   const rel = relation.score;
-  const mood: OfflineSummitResult['mood'] =
+  const concessionNow = hasConcessionOffer(userMessage);
+  const priorPlayerTurns = history.filter((m) => m.sender === 'player').length;
+  const alreadyPushedBack = history.some(
+    (m) => m.sender === 'leader' && (m.decision === 'REJECTED' || m.decision === 'COUNTER_OFFER')
+  );
+  const persuaded = concessionNow || (alreadyPushedBack && priorPlayerTurns >= 2);
+  const defaultMood: OfflineSummitResult['mood'] =
     rel >= 45 ? 'WARM' : rel >= 10 ? 'PRAGMATIC' : rel >= -25 ? 'CAUTIOUS' : rel >= -55 ? 'FIRM' : 'HOSTILE';
 
-  // 1. Peace / Non-Aggression Pact
   if (/(non[- ]?aggression|peace|ceasefire|no[- ]?war|shanti|samjhota|yudh\s*na|war\s*stop)/i.test(lower)) {
-    if (rel < -45) {
+    if (rel < -40 && !concessionNow) {
       return {
-        mood: 'FIRM',
-        relationDelta: 3,
+        mood: 'HOSTILE',
+        decision: 'REJECTED',
+        relationDelta: -1,
         reply: useHi
-          ? `${player.leaderName} ji, hamare beech vishwas abhi kam hai. Pehle aap tariff kam karein ya chhoti trade deal se bharosa badhayein, tab shanti samjhota sambhav hoga.`
-          : `Our bilateral trust is still fragile, ${player.leaderName}. Let us rebuild confidence with lower tariffs or trade cooperation before signing a binding peace accord.`,
+          ? `${player.leaderName} ji, sirf shabdon se bharosa nahi banta — abhi hamara bond ${rel} hai. Hum bina thos guarantee ya trade/aid concession ke peace pact sign nahi karenge.`
+          : `Words alone cannot erase a bond of ${rel}, ${player.leaderName}. ${partner.name} rejects a premature peace pact unless you offer concrete guarantees, lower tariffs, or economic cooperation first.`,
+      };
+    }
+    if (rel < 5 && !persuaded) {
+      return {
+        mood: 'CAUTIOUS',
+        decision: 'COUNTER_OFFER',
+        relationDelta: 2,
+        reply: useHi
+          ? `Shanti accha vichar hai, par ${partner.name} ki parliament kuch thos fayda chahti hai. Agar aap UN mein hamara samarthan karein ya trade/aid ka bharosa dein, tabhi hum sign karenge. Ek aur baar apna offer rakhein.`
+          : `Peace sounds noble, yet my cabinet requires real assurance before signing. Offer reciprocal trade access, UN backing, or a goodwill investment and I will put the Non-Aggression Accord on the table.`,
       };
     }
     return {
       mood: 'WARM',
+      decision: 'ACCEPTED',
       relationDelta: 6,
       reply: useHi
-        ? `Hum kshetra mein shanti aur sthirta chahte hain. ${partner.name} aapke saath Non-Aggression Pact aur UN mein sahyog ke liye taiyaar hai. Neeche samjhota sign karein.`
-        : `Stability serves both our peoples. ${partner.name} welcomes a formal Non-Aggression Pact and mutual diplomatic coordination. You may ratify the agreement below.`,
+        ? `Aapki gambhirta dekhkar ${partner.name} ab santusht hai. Hum Non-Aggression & Peace Accord par dastakhat karne ke liye taiyaar hain.`
+        : `Your terms address our core security concerns. ${partner.name} agrees to sign the Non-Aggression & Peace Accord below.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
@@ -65,23 +100,44 @@ export function runOfflineSummitReply(
     };
   }
 
-  // 2. Defense Pact
   if (/(defense\s*pact|defence\s*pact|ally|alliance|raksha\s*samjhota|military\s*alliance|mutual\s*defense)/i.test(lower)) {
-    if (rel < 35) {
+    if (rel < 40) {
+      return {
+        mood: rel < 0 ? 'HOSTILE' : 'FIRM',
+        decision: 'REJECTED',
+        relationDelta: -2,
+        reply: useHi
+          ? `Saaf keh du — Mutual Defense Pact mein hamari sena aapke liye ladne ki zimmedari leti hai. Abhi bond sirf ${rel >= 0 ? `+${rel}` : rel} hai (kam se kam +40 chahiye). Isliye abhi hamara jawab NA hai.`
+          : `Let me be blunt: a Mutual Defense Pact commits ${partner.name}'s soldiers to your wars. With our bond at only ${rel >= 0 ? `+${rel}` : rel} (we need +40+), I must refuse for now. Build trust with trade, aid, or joint factories first.`,
+      };
+    }
+    if (!persuaded && rel < 65) {
       return {
         mood: 'CAUTIOUS',
-        relationDelta: 3,
+        decision: 'COUNTER_OFFER',
+        relationDelta: 2,
         reply: useHi
-          ? `Mutual Defense Pact ek bada kadam hai. Abhi hamara bond ${rel >= 0 ? `+${rel}` : rel} hai — ise thoda aur mazboot karein (lagbhag +35), tab hum turant sign kar denge.`
-          : `A Mutual Defense Pact carries serious obligations. With our bond currently at ${rel >= 0 ? `+${rel}` : rel}, let us expand trade or aid first to deepen strategic trust.`,
+          ? `Hum alliance par soch sakte hain, lekin iske badle aapko joint defense investment aur hamari suraksha zarooraton ka bharosa dena hoga. Kya aap $12B strategic commitment dene ko taiyaar hain?`
+          : `We could ratify a Mutual Defense Pact, but only if ${player.name} matches our risk with real reciprocity — commit $12B in joint deterrence & logistics or lower tariffs further.`,
+        deal: {
+          id: uid('deal'),
+          partnerId: partner.id,
+          type: 'DEFENSE_PACT',
+          title: `${player.name}–${partner.name} Defense Pact ($12B Co-Fund)`,
+          summary: `Establishes mutual defense coordination with a $12B shared deterrence commitment.`,
+          costOrValueB: -12,
+          relationDelta: 20,
+          softPowerDelta: 2.5,
+        },
       };
     }
     return {
       mood: 'WARM',
+      decision: 'ACCEPTED',
       relationDelta: 7,
       reply: useHi
-        ? `${partner.name} aur ${player.name} ki strategic sajhedari hamare liye bahut zaroori hai. Hum Mutual Defense Pact sign karne ko taiyaar hain.`
-        : `Our strategic partnership has matured well. ${partner.name} is prepared to sign a Mutual Defense Pact strengthening deterrence for both nations.`,
+        ? `Hamara bharosa mazboot hai. ${partner.name} aapke saath Mutual Defense Pact sign karne ko taiyaar hai.`
+        : `Our strategic interests are strongly aligned. ${partner.name} agrees to sign the Mutual Defense Pact below.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
@@ -95,7 +151,6 @@ export function runOfflineSummitReply(
     };
   }
 
-  // 3. Arms Purchase / Sale
   if (/(jet|fighter|missile|drone|uav|tank|navy|destroyer|weapon|arms|defense\s*deal|defence\s*deal|hathiyar|raksha\s*sauda)/i.test(lower)) {
     const isSelling = /(sell|export|supply\s*to\s*you|bech|khareedo\s*hamse)/i.test(lower);
     let wt: WeaponType = 'jets';
@@ -105,42 +160,69 @@ export function runOfflineSummitReply(
     else if (/navy|ship|destroyer/i.test(lower)) wt = 'navy';
     const spec = WEAPON_CATALOG[wt];
 
-    if (rel < -35) {
+    if (rel < -20) {
       return {
         mood: 'HOSTILE',
+        decision: 'REJECTED',
         relationDelta: -2,
         reply: useHi
-          ? `Vartaman rajneetik tanav ke karan hum abhi ${spec.name} ki defense deal nahi kar sakte.`
-          : `Given current bilateral tensions, our defense ministry cannot approve a ${spec.name} transfer at this time.`,
+          ? `Aapsi tanav (bond ${rel}) ko dekhte hue hamara raksha mantralaya ${spec.name} ka transfer manzoor nahi kar sakta.`
+          : `Our defense ministry refuses to transfer or procure ${spec.name} while bilateral relations remain at ${rel}.`,
       };
     }
 
-    const price = Number((spec.unitCostB * (isSelling ? 1.2 : 1.1)).toFixed(1));
+    const basePrice = Number((spec.unitCostB * (isSelling ? 1.15 : 1.25)).toFixed(1));
+    const fairPrice = Number((spec.unitCostB * (isSelling ? 1.2 : 1.08)).toFixed(1));
+
+    if (!persuaded) {
+      return {
+        mood: 'FIRM',
+        decision: 'COUNTER_OFFER',
+        relationDelta: 1,
+        reply: useHi
+          ? isSelling
+            ? `Hum aapke ${spec.name} (+${spec.batchSize}) lene par soch sakte hain, par aapka rate zyada hai. Hamara counter-offer $${basePrice}B hai (ya tariff concession ke saath $${fairPrice}B).`
+            : `${spec.name} (+${spec.batchSize}) ki maang poori duniya mein zyada hai. Hum isse $${basePrice}B mein hi denge — agar aap mutual trade/discount offer karein to rate $${fairPrice}B ho sakta hai.`
+          : isSelling
+            ? `We might buy +${spec.batchSize} ${spec.name}, but only if the price protects our defense budget. Take our counter-offer of $${basePrice}B or sweeten the partnership for better terms.`
+            : `${spec.name} slots are heavily backlogged. Our export price stands at $${basePrice}B unless ${player.name} offers reciprocal trade or investment concessions.`,
+        deal: {
+          id: uid('deal'),
+          partnerId: partner.id,
+          type: isSelling ? 'ARMS_SELL' : 'ARMS_BUY',
+          title: `Counter-Offer: ${isSelling ? 'Export' : 'Acquire'} ${spec.batchSize} ${spec.name}`,
+          summary: `${isSelling ? 'Sell' : 'Buy'} +${spec.batchSize} ${spec.name} with ${partner.name} at firm rate $${basePrice}B (+ ${relation.tariff}% customs note).`,
+          weaponType: wt,
+          quantity: spec.batchSize,
+          tariffPct: relation.tariff,
+          costOrValueB: isSelling ? basePrice : -basePrice,
+          relationDelta: 7,
+        },
+      };
+    }
+
     return {
       mood: 'PRAGMATIC',
+      decision: 'ACCEPTED',
       relationDelta: 5,
       reply: useHi
-        ? isSelling
-          ? `Hum aapke ${spec.name} (+${spec.batchSize}) kharidne mein ruchi rakhte hain. $${price}B ka contract taiyaar hai.`
-          : `${partner.name} aapko +${spec.batchSize} ${spec.name} dene ko taiyaar hai. Kimat $${price}B hogi aur saath mein bilateral bond bhi badhega.`
-        : isSelling
-          ? `Our armed forces are interested in acquiring +${spec.batchSize} ${spec.name} from ${player.name} for $${price}B.`
-          : `${partner.name} is willing to supply +${spec.batchSize} ${spec.name} at $${price}B. Ratify the defense agreement below to complete delivery.`,
+        ? `Chaliye aapke offer aur concession ke badle hum $${fairPrice}B par ${spec.name} (+${spec.batchSize}) ka contract final karte hain.`
+        : `Fair enough — given your reciprocal commitment, we accept $${fairPrice}B for +${spec.batchSize} ${spec.name}.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
         type: isSelling ? 'ARMS_SELL' : 'ARMS_BUY',
         title: `${isSelling ? 'Export' : 'Acquire'} ${spec.batchSize} ${spec.name}`,
-        summary: `${isSelling ? 'Sell' : 'Buy'} +${spec.batchSize} ${spec.name} with ${partner.name} (${isSelling ? `+$${price}B` : `-$${price}B`}).`,
+        summary: `${isSelling ? 'Sell' : 'Buy'} +${spec.batchSize} ${spec.name} at negotiated price $${fairPrice}B.`,
         weaponType: wt,
         quantity: spec.batchSize,
-        costOrValueB: isSelling ? price : -price,
-        relationDelta: 8,
+        tariffPct: relation.tariff,
+        costOrValueB: isSelling ? fairPrice : -fairPrice,
+        relationDelta: 10,
       },
     };
   }
 
-  // 4. Joint Factory
   if (/(factory|joint|manufactur|semiconductor|chip|pharma|steel|fdi|plant|udhyog|fektri|fectory|karkhana)/i.test(lower)) {
     let com: CommodityId = 'semiconductors';
     if (/pharma|med|dawai/i.test(lower)) com = 'pharma';
@@ -148,19 +230,37 @@ export function runOfflineSummitReply(
     else if (/it|tech|digital/i.test(lower)) com = 'it_services';
     else if (/oil|gas|energy/i.test(lower)) com = 'oil_gas';
     else if (/defense|defence|weapon/i.test(lower)) com = 'defense_tech';
-    const cost = 14;
+
+    const comLabel = COMMODITY_MAP[com].name;
+    const cost = persuaded ? 14 : 18;
+    if (rel < -15 && !concessionNow) {
+      return {
+        mood: 'FIRM',
+        decision: 'REJECTED',
+        relationDelta: -1,
+        reply: useHi
+          ? `${partner.name} ki companiyaan abhi aapke desh mein ${comLabel} plant lagane se darr rahi hain (bond ${rel}). Pehle tariff/trust theek karein.`
+          : `Our investors will not commit capital to a joint ${comLabel} plant while bilateral trust sits at ${rel}. Improve trade terms first.`,
+      };
+    }
+
     return {
-      mood: 'WARM',
-      relationDelta: 6,
+      mood: persuaded ? 'WARM' : 'PRAGMATIC',
+      decision: persuaded ? 'ACCEPTED' : 'COUNTER_OFFER',
+      relationDelta: persuaded ? 6 : 3,
       reply: useHi
-        ? `Yeh dono deshon ke rozgar aur supply chain ke liye shandar vichar hai! Chaliye ${com.replace('_', ' ')} ke liye joint factory ($${cost}B nivesh) ka samjhota sign karte hain.`
-        : `Co-producing ${com.replace('_', ' ')} strengthens both of our industrial bases. Let us formalize a joint manufacturing venture with a $${cost}B shared investment.`,
+        ? persuaded
+          ? `Ab yeh deal dono ke liye profitable hai! $${cost}B ke nivesh ke saath Joint ${comLabel} Factory shuru karte hain.`
+          : `Hum ${comLabel} factory mein interest rakhte hain, lekin technology sharing ke badle aapko majority capital ($${cost}B) dena hoga.`
+        : persuaded
+          ? `Now the economics work for both capitals. Let us sign the $${cost}B Joint ${comLabel} Factory accord.`
+          : `${partner.name} will only share ${comLabel} know-how if ${player.name} anchors $${cost}B in upfront capital. Accept our counter-terms or offer better market access.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
         type: 'JOINT_FACTORY',
-        title: `Joint ${com.replace('_', ' ').toUpperCase()} Factory`,
-        summary: `Builds +4 ${com.replace('_', ' ')} capacity and adds jobs & GDP growth for both nations.`,
+        title: `Joint ${comLabel} Factory ($${cost}B)`,
+        summary: `Builds +4 ${comLabel} capacity per quarter into your factory output and boosts jobs & GDP growth.`,
         commodity: com,
         quantity: 4,
         costOrValueB: -cost,
@@ -171,21 +271,43 @@ export function runOfflineSummitReply(
     };
   }
 
-  // 5. Tariff / Trade Pact
-  if (/(tariff|trade|vyapar|tax|duty|export|import|business|deal|market|bond)/i.test(lower)) {
-    const newTariff = Math.max(3, relation.tariff - 5);
+  if (/(tariff|trade|vyapar|tax|duty|terrif|terif|shulk|export|import|business|deal|market|bond)/i.test(lower)) {
+    const reqNum = userMessage.match(/(\d{1,2})\s*%/);
+    const askedTariff = reqNum ? Number(reqNum[1]) : Math.max(5, relation.tariff - 6);
+    const exBefore = calculateTariffBreakdown(100, relation.tariff);
+
+    if (askedTariff <= 4 && !persuaded) {
+      const counter = Math.max(10, Math.min(14, relation.tariff - 4));
+      const exCounter = calculateTariffBreakdown(100, counter);
+      return {
+        mood: 'FIRM',
+        decision: 'REJECTED',
+        relationDelta: -1,
+        reply: useHi
+          ? `${askedTariff}% tariff bilkul manzoor nahi — $100B trade par hamari customs kamai $${exBefore.tariffDutyB}B se girkar seedhe $${askedTariff}B reh jayegi! Kam se kam ${counter}% par baat karein ($${exCounter.tariffDutyB}B duty).`
+          : `Cutting tariff all the way to ${askedTariff}% is unacceptable — on $100B in trade, our customs revenue would collapse from $${exBefore.tariffDutyB}B to $${askedTariff}B! Offer reciprocity or consider ${counter}%.`,
+      };
+    }
+
+    const newTariff = persuaded ? Math.max(4, Math.min(askedTariff, relation.tariff - 3)) : Math.max(8, relation.tariff - 4);
+    const exNew = calculateTariffBreakdown(100, newTariff);
     return {
-      mood: 'PRAGMATIC',
-      relationDelta: 5,
+      mood: persuaded ? 'WARM' : 'CAUTIOUS',
+      decision: persuaded ? 'ACCEPTED' : 'COUNTER_OFFER',
+      relationDelta: persuaded ? 5 : 2,
       reply: useHi
-        ? `Hum vyapar badhane ke paksh mein hain. Agar hum aapsi tariff ko ${relation.tariff}% se ghatakar ${newTariff}% kar dein, to dono deshon ke exports tezi se badhenge.`
-        : `Expanding bilateral trade benefits both economies. I propose lowering our mutual tariff from ${relation.tariff}% to ${newTariff}% under a formal Trade Pact.`,
+        ? persuaded
+          ? `Aapke reciprocal offer ke badle hum tariff ${relation.tariff}% se ghatakar ${newTariff}% karne par raazi hain ($100B trade par $${exBefore.tariffDutyB}B se $${exNew.tariffDutyB}B duty).`
+          : `Hum seedhe bada cut nahi denge. Abhi ${relation.tariff}% ($${exBefore.tariffDutyB}B duty on $100B) hai — hamara counter-offer ${newTariff}% ($${exNew.tariffDutyB}B duty) hai. Kya aapko manzoor hai?`
+        : persuaded
+          ? `With mutual benefit secured, ${partner.name} agrees to lower our bilateral tariff from ${relation.tariff}% to ${newTariff}% (duty on $100B drops from $${exBefore.tariffDutyB}B to $${exNew.tariffDutyB}B).`
+          : `My finance minister cannot justify giving away customs revenue for free. I counter at ${newTariff}% tariff (down from ${relation.tariff}% — duty per $100B becomes $${exNew.tariffDutyB}B).`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
         type: 'TARIFF_DEAL',
-        title: `Bilateral Tariff Cut to ${newTariff}%`,
-        summary: `Reduces customs duty from ${relation.tariff}% to ${newTariff}% and deepens commercial ties.`,
+        title: `Bilateral Tariff ${relation.tariff}% → ${newTariff}%`,
+        summary: `On $100B trade, customs duty shifts from $${exBefore.tariffDutyB}B to $${exNew.tariffDutyB}B (saves $${(exBefore.tariffDutyB - exNew.tariffDutyB).toFixed(1)}B per $100B).`,
         tariffPct: newTariff,
         costOrValueB: 0,
         relationDelta: 10,
@@ -194,35 +316,57 @@ export function runOfflineSummitReply(
     };
   }
 
-  // 6. UN Vote Support
   if (/(un|united\s*nations|veto|security\s*council|seat|vote|resolution)/i.test(lower)) {
+    if (rel < -10 && !concessionNow) {
+      return {
+        mood: 'FIRM',
+        decision: 'REJECTED',
+        relationDelta: -1,
+        reply: useHi
+          ? `Hum apna UN vote muft mein nahi bechte. Abhi hamara bond ${rel} hai — koi solid economic/diplomatic incentive dein tab sochenge.`
+          : `${partner.name} does not trade its UN vote lightly while our bond sits at ${rel}. Put real strategic backing or economic aid on the table first.`,
+      };
+    }
+    const cost = rel >= 35 ? 6 : 10;
     return {
-      mood: rel >= 10 ? 'WARM' : 'PRAGMATIC',
-      relationDelta: 4,
+      mood: persuaded ? 'WARM' : 'PRAGMATIC',
+      decision: persuaded ? 'ACCEPTED' : 'COUNTER_OFFER',
+      relationDelta: 3,
       reply: useHi
-        ? `${partner.name} antarrashtriya manch par aapsi sahyog ko mahatva deta hai. Hum UN voting mein aapke prastav ka samarthan karne ke liye taiyaar hain ($8B diplomatic fund).`
-        : `${partner.name} values multilateral coordination. With a modest $8B joint development commitment, our delegation will back your position in the UN General Assembly.`,
+        ? `UN mein aapke prastav ka samarthan tabhi milega jab $${cost}B joint development fund pakka ho. Is shart par hum taiyaar hain.`
+        : `Our UN delegation will back your resolution in exchange for a $${cost}B joint development fund commitment.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
         type: 'UN_VOTE_SUPPORT',
-        title: `UN Voting & Diplomatic Support Accord`,
-        summary: `Secures ${partner.name}'s diplomatic backing in UN assembly votes and boosts global standing.`,
-        costOrValueB: -8,
+        title: `UN Voting Support Accord ($${cost}B)`,
+        summary: `Secures ${partner.name}'s diplomatic backing in UN assembly votes for $${cost}B.`,
+        costOrValueB: -cost,
         relationDelta: 14,
         softPowerDelta: 4,
       },
     };
   }
 
-  // 7. Aid / Loan
   if (/(aid|loan|help|fund|support|madad|paise|money|bailout)/i.test(lower)) {
+    const wantsFreeCash = /(give\s*us|hume\s*do|de\s*do|send\s*us\s*money|help\s*us)/i.test(lower) && !concessionNow;
+    if (wantsFreeCash) {
+      return {
+        mood: 'FIRM',
+        decision: 'REJECTED',
+        relationDelta: -2,
+        reply: useHi
+          ? `${partner.name} ka khazana hamare taxpayers ka hai — hum bina strategic guarantee ya return deal ke muft paisa nahi baant sakte.`
+          : `Our treasury answers to ${partner.name}'s taxpayers. We refuse to hand out free aid unless there is a clear strategic return for us.`,
+      };
+    }
     return {
       mood: 'PRAGMATIC',
+      decision: 'ACCEPTED',
       relationDelta: 4,
       reply: useHi
-        ? `Aarthik sahyog se hamare sambandh aur mazboot honge. Hum $12B ki development aid/partnership package ki peshkash rakh rahe hain.`
-        : `Economic assistance builds enduring goodwill. We can ratify a $12B bilateral aid and infrastructure cooperation package below.`,
+        ? `Agar aap hamare infra projects mein $12B partnership fund de rahe hain, to hamare rishte bahut mazboot honge.`
+        : `A $12B bilateral infrastructure and aid commitment from ${player.name} earns substantial goodwill in ${partner.capital}.`,
       deal: {
         id: uid('deal'),
         partnerId: partner.id,
@@ -236,19 +380,20 @@ export function runOfflineSummitReply(
     };
   }
 
-  // Default greeting / open dialogue
   return {
-    mood,
-    relationDelta: 2,
+    mood: defaultMood,
+    decision: 'NEGOTIATING',
+    relationDelta: 1,
     reply: useHi
-      ? `Namaskar ${player.leaderName} ji, ${partner.capital} mein aapka swagat hai. Hamara current bond ${rel >= 0 ? `+${rel}` : rel} aur tariff ${relation.tariff}% hai. Aap kis vishay par samjhota karna chahte hain — Trade/Tariff, Joint Factory, Defense Weapons, Non-Aggression Peace Pact, ya UN support?`
-      : `Welcome to ${partner.capital}, ${player.leaderName}. With our bond at ${rel >= 0 ? `+${rel}` : rel} and tariff at ${relation.tariff}%, let us talk specifics — tariffs & trade, joint factories, defense weapons, a peace pact, or UN voting support.`,
+      ? `${player.leaderName} ji, seedhi baat karein — ${partner.name} apna hit pehle dekhta hai. Bond ${rel >= 0 ? `+${rel}` : rel}, Tariff ${relation.tariff}% hai. Agar aap Tariff, Joint Factory, Arms, Peace Pact ya UN Vote par deal chahte hain, to batayein badle mein hume kya milega?`
+      : `Be direct with me, ${player.leaderName} — ${partner.name} negotiates strictly for national interest. With our bond at ${rel >= 0 ? `+${rel}` : rel} and tariff at ${relation.tariff}%, tell me what concrete benefit you offer in exchange for your proposal.`,
   };
 }
 
 export interface OfflineGroupReply {
   countryId: string;
   mood: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+  decision: DiplomacyDecision;
   text: string;
 }
 
@@ -258,12 +403,20 @@ export function runOfflineGroupReplies(
   player: Country,
   members: Country[],
   marketPrices: Record<CommodityId, number>,
-  language: 'en' | 'hi'
+  language: 'en' | 'hi',
+  relationsMap?: Record<string, BilateralRelation>
 ): { replies: OfflineGroupReply[]; deal?: GroupProposedDeal } {
   const lower = userMessage.toLowerCase();
   const useHi = language === 'hi' || detectHinglish(userMessage);
+  const concession = hasConcessionOffer(userMessage);
   const speakers = members.slice(0, Math.min(3, members.length));
   if (speakers.length === 0) return { replies: [] };
+
+  const getBond = (m: Country): number => {
+    if (!relationsMap) return 15;
+    const direct = relationsMap[`${player.id}__${m.id}`] || relationsMap[`${m.id}__${player.id}`];
+    return direct ? direct.score : 10;
+  };
 
   const detectCommodity = (): CommodityId => {
     if (/oil|gas|energy|tel|petrol/i.test(lower)) return 'oil_gas';
@@ -277,36 +430,64 @@ export function runOfflineGroupReplies(
     return 'oil_gas';
   };
 
-  // 1. Supply Withholding / Stockpiling
   if (/(withhold|stock|hoard|rok|jama|supply\s*cut|cut\s*supply|reserve)/i.test(lower)) {
     const com = detectCommodity();
     const comName = COMMODITY_MAP[com].name;
-    const hold = lower.includes('release') || lower.includes('chhod') ? 0 : 35;
-    return {
-      replies: speakers.map((m, i) => ({
+    const isRelease = lower.includes('release') || lower.includes('chhod');
+    const hold = isRelease ? 0 : 35;
+
+    let supporters = 0;
+    const replies: OfflineGroupReply[] = speakers.map((m) => {
+      const surplus = getSurplus(m, com);
+      const isExporter = surplus >= 3;
+      const backs = isRelease ? !isExporter : isExporter || concession;
+      if (backs) supporters += 1;
+
+      if (backs) {
+        return {
+          countryId: m.id,
+          mood: 'PRAGMATIC',
+          decision: 'ACCEPTED',
+          text: useHi
+            ? isRelease
+              ? `Hum ${comName} ke bade buyer hain — reserve kholne se mehangai giregi, ${m.name} samarthan karta hai.`
+              : `Hum ${comName} exporter hain — ${hold}% supply reserve karne se hamari kamai badhegi, ${m.name} raazi hai.`
+            : isRelease
+              ? `As a major ${comName} consumer, releasing reserves lowers our import bill. ${m.name} backs it.`
+              : `As a net ${comName} exporter, locking ${hold}% supply protects our revenue. ${m.name} supports this.`,
+        };
+      }
+      return {
         countryId: m.id,
-        mood: 'PRAGMATIC',
+        mood: 'FIRM',
+        decision: isExporter && isRelease ? 'REJECTED' : 'REJECTED',
         text: useHi
-          ? i === 0
-            ? `Sahi vichar hai! Agar hum sab ${comName} ki ${hold}% supply stock kar dein to market tight hoga aur rate badh jayega.`
-            : `${m.name} bhi sahmat hai — joint supply control se sabhi members ko behtar daam milenge.`
-          : i === 0
-            ? `Agreed. If ${group.name} coordinates a ${hold}% reserve hold on ${comName}, global scarcity will push prices higher.`
-            : `${m.name} backs this supply discipline for mutual revenue stability.`,
-      })),
-      deal: {
-        id: uid('gdeal'),
-        type: 'GROUP_WITHHOLD',
-        title: `${group.name}: ${hold}% ${comName} Stockpile Hold`,
-        summary: `All ${group.memberIds.length} members withhold ${hold}% of surplus ${comName} to move market rates.`,
-        commodity: com,
-        withholdPct: hold,
-        relationDelta: 8,
-      },
+          ? isRelease
+            ? `Bilkul nahi — saste ${comName} se ${m.name} ki factory ko nuksan hoga.`
+            : `Main virodh karta hoon! ${m.name} ${comName} ka kharidne wala desh hai — supply rokne se hamari janta mein mehangai badhegi.`
+          : isRelease
+            ? `Rejected. Dumping ${comName} destroys our export margins.`
+            : `I object! ${m.name} imports ${comName} — withholding ${hold}% spikes domestic inflation. Offer us a discount or compromise first.`,
+      };
+    });
+
+    const hasCompromise = supporters >= Math.ceil(speakers.length / 2);
+    return {
+      replies,
+      deal: hasCompromise
+        ? {
+            id: uid('gdeal'),
+            type: 'GROUP_WITHHOLD',
+            title: `${group.name}: Compromise ${isRelease ? '0%' : `${Math.round(hold * 0.7)}%`} ${comName} Hold`,
+            summary: `Majority-backed compromise across ${group.memberIds.length} nations (${supporters}/${speakers.length} key speakers agree).`,
+            commodity: com,
+            withholdPct: isRelease ? 0 : Math.round(hold * 0.7),
+            relationDelta: 6,
+          }
+        : undefined,
     };
   }
 
-  // 2. Price Fixing / Cartel Deal
   if (/(price|rate|kimat|daam|cartel|fix|expensive|cheap|badha|ghata)/i.test(lower)) {
     const com = detectCommodity();
     const comName = COMMODITY_MAP[com].name;
@@ -315,103 +496,135 @@ export function runOfflineGroupReplies(
     const numMatch = userMessage.match(/\$?\s*(\d{2,3})/);
     const target = numMatch
       ? Math.max(12, Math.min(350, Number(numMatch[1])))
-      : Number((cur * (lowered ? 0.82 : 1.24)).toFixed(1));
-    return {
-      replies: speakers.map((m, i) => ({
+      : Number((cur * (lowered ? 0.84 : 1.2)).toFixed(1));
+    const raising = target > cur;
+
+    let agrees = 0;
+    const replies: OfflineGroupReply[] = speakers.map((m) => {
+      const surplus = getSurplus(m, com);
+      const wantsHigher = surplus >= 2;
+      const aligns = raising ? wantsHigher || concession : !wantsHigher || concession;
+      if (aligns) agrees += 1;
+      return {
         countryId: m.id,
-        mood: 'WARM',
+        mood: aligns ? 'PRAGMATIC' : 'CAUTIOUS',
+        decision: aligns ? 'ACCEPTED' : 'COUNTER_OFFER',
         text: useHi
-          ? i === 0
-            ? `${group.name} milkar ${comName} ka target rate $${target}M/unit fix kar sakta hai (abhi $${cur}M hai).`
-            : `${m.name} is price deal par sign karne ke liye taiyaar hai.`
-          : i === 0
-            ? `${group.name} can coordinate a target benchmark of $${target}M/unit for ${comName} (currently $${cur}M).`
-            : `${m.name} supports ratifying this shared pricing accord below.`,
-      })),
+          ? aligns
+            ? `${m.name} $${target}M/unit ke target se sahmat hai — yeh hamare trade balance ke anukool hai.`
+            : `${m.name} seedhe $${target}M nahi maan sakta (abhi $${cur}M hai). Beech ka rate $${Math.round((cur + target) / 2)}M rakhein tab sochenge.`
+          : aligns
+            ? `${m.name} backs the $${target}M/unit ${comName} benchmark.`
+            : `$${target}M hurts ${m.name}'s ${raising ? 'importers' : 'producers'}. Compromise closer to $${Math.round((cur + target) / 2)}M instead.`,
+      };
+    });
+
+    const compromiseRate = agrees === speakers.length ? target : Number(((cur + target) / 2).toFixed(1));
+    return {
+      replies,
       deal: {
         id: uid('gdeal'),
         type: 'GROUP_PRICE_DEAL',
-        title: `Set ${comName} Target Rate at $${target}M`,
-        summary: `Members coordinate exports to pull global ${comName} price toward $${target}M/unit for 10 quarters.`,
+        title: `Set ${comName} Target at $${compromiseRate}M`,
+        summary: `Compromise benchmark (${agrees}/${speakers.length} backed full ask; adjusted to $${compromiseRate}M from $${cur}M).`,
         commodity: com,
-        targetPriceM: target,
-        relationDelta: 9,
+        targetPriceM: compromiseRate,
+        relationDelta: agrees === speakers.length ? 9 : 6,
       },
     };
   }
 
-  // 3. Group Tariff Agreement (default 18% negotiation!)
   if (/(tariff|tax|duty|terrif|terif|shulk|custom)/i.test(lower)) {
     const curT = group.sharedTariffPct ?? 18;
     const numMatch = userMessage.match(/(\d{1,2})\s*%/);
     const raise = /(raise|up|high|increase|badha)/i.test(lower);
-    const newT = numMatch ? Math.min(50, Math.max(0, Number(numMatch[1]))) : raise ? Math.min(50, curT + 6) : Math.max(4, curT - 6);
-    return {
-      replies: speakers.map((m, i) => ({
+    const asked = numMatch ? Math.min(50, Math.max(0, Number(numMatch[1]))) : raise ? Math.min(50, curT + 6) : Math.max(6, curT - 6);
+    const tooSharpCut = asked < 6 && !concession;
+    const compromiseT = tooSharpCut ? Math.max(10, curT - 4) : asked;
+    const exOld = calculateTariffBreakdown(20, curT);
+    const exNew = calculateTariffBreakdown(20, compromiseT);
+
+    const replies: OfflineGroupReply[] = speakers.map((m, i) => {
+      if (tooSharpCut && i === 0) {
+        return {
+          countryId: m.id,
+          mood: 'FIRM',
+          decision: 'COUNTER_OFFER',
+          text: useHi
+            ? `${asked}% bahut kam hai — ${m.name} ka customs revenue khatam ho jayega! Beech ka rasta ${compromiseT}% rakhein.`
+            : `${asked}% wipes out ${m.name}'s customs revenue. Counter-proposal: move gradually from ${curT}% to ${compromiseT}%.`,
+        };
+      }
+      return {
         countryId: m.id,
-        mood: 'PRAGMATIC',
+        mood: i === 1 && !concession ? 'CAUTIOUS' : 'PRAGMATIC',
+        decision: i === 1 && !concession ? 'COUNTER_OFFER' : 'ACCEPTED',
         text: useHi
-          ? i === 0
-            ? `Abhi group tariff ${curT}% hai. Agar sabhi member desh ise ${newT}% kar dein to vyapar turant asaan hoga.`
-            : `${m.name} is ${newT}% group tariff deal ko approve karne ke liye taiyaar hai.`
-          : i === 0
-            ? `Our shared group tariff stands at ${curT}%. Moving all members to ${newT}% gives everyone clear terms.`
-            : `${m.name} agrees to align customs duty at ${newT}% within ${group.name}.`,
-      })),
+          ? `On $20B shipment, duty $${exOld.tariffDutyB}B se $${exNew.tariffDutyB}B hogi. ${m.name} ${compromiseT}% par sign kar sakta hai.`
+          : `On a $20B trade shipment, customs duty shifts from $${exOld.tariffDutyB}B to $${exNew.tariffDutyB}B. ${m.name} can live with ${compromiseT}%.`,
+      };
+    });
+
+    return {
+      replies,
       deal: {
         id: uid('gdeal'),
         type: 'GROUP_TARIFF',
-        title: `Set Group Tariff to ${newT}%`,
-        summary: `Updates bilateral tariff between all ${group.memberIds.length} member nations from ${curT}% to ${newT}%.`,
-        tariffPct: newT,
+        title: `Group Tariff: ${curT}% → ${compromiseT}%`,
+        summary: `On a $20B shipment, duty moves from $${exOld.tariffDutyB}B to $${exNew.tariffDutyB}B (saves/adds $${Math.abs(exOld.tariffDutyB - exNew.tariffDutyB).toFixed(2)}B).`,
+        tariffPct: compromiseT,
         relationDelta: 8,
       },
     };
   }
 
-  // 4. Defense Pact
   if (/(defense|defence|military|war|raksha|army|ally|security)/i.test(lower)) {
-    return {
-      replies: speakers.map((m, i) => ({
+    let yesCount = 0;
+    const replies: OfflineGroupReply[] = speakers.map((m) => {
+      const b = getBond(m);
+      const ok = b >= 30 || (b >= 10 && concession);
+      if (ok) yesCount += 1;
+      return {
         countryId: m.id,
-        mood: 'WARM',
+        mood: ok ? 'WARM' : 'FIRM',
+        decision: ok ? 'ACCEPTED' : 'REJECTED',
         text: useHi
-          ? i === 0
-            ? `${group.name} mein milkar defense pact karne se sabhi desh surakshit honge.`
-            : `${m.name} joint deterrence pact ka poora samarthan karta hai.`
-          : i === 0
-            ? `A shared defense guarantee inside ${group.name} deters adversaries across our regions.`
-            : `${m.name} is ready to ratify the collective security accord.`,
-      })),
-      deal: {
-        id: uid('gdeal'),
-        type: 'GROUP_DEFENSE_PACT',
-        title: `${group.name} Collective Defense Pact`,
-        summary: `Signs mutual defense pact across all ${group.memberIds.length} member nations.`,
-        relationDelta: 12,
-      },
+          ? ok
+            ? `${m.name} collective defense ke liye taiyaar hai (bond +${b}).`
+            : `Abhi ${m.name} defence pact sign nahi karega (bond ${b}). Sirf trade tak seemit rahein jab tak bharosa na badhe.`
+          : ok
+            ? `${m.name} endorses collective security deterrence inside ${group.name}.`
+            : `${m.name} rejects a military guarantee at bond ${b}. Keep this group focused on trade until trust deepens.`,
+      };
+    });
+
+    return {
+      replies,
+      deal:
+        yesCount >= 2
+          ? {
+              id: uid('gdeal'),
+              type: 'GROUP_DEFENSE_PACT',
+              title: `${group.name} Collective Defense Pact`,
+              summary: `Majority defense pact backed by ${yesCount}/${speakers.length} key members.`,
+              relationDelta: 12,
+            }
+          : undefined,
     };
   }
 
-  // 5. Default / Trade Pact
   return {
     replies: speakers.map((m, i) => ({
       countryId: m.id,
-      mood: i === 0 ? 'WARM' : 'PRAGMATIC',
+      mood: i === 0 ? 'PRAGMATIC' : 'CAUTIOUS',
+      decision: 'NEGOTIATING',
       text: useHi
         ? i === 0
-          ? `${player.leaderName} ji, ${group.name} group chat me swagat hai! Yahan aap sabhi se ek saath Tariff (18% default), Price Fix, Supply Stock/Rokna, ya Defense Pact par deal kar sakte hain.`
-          : `${m.name} sahyog ke liye taiyaar hai — koi specific proposal (jaise "oil supply 35% stock karo" ya "tariff 10% karo") bhejein!`
+          ? `${player.leaderName} ji, ${group.name} mein har desh apna fayda dekhta hai. Koi specific deal rakhein — jaise "tariff 12% karo" ya "oil supply 35% stock karo" — aur dekhein kaun maanta hai aur kaun virodh!`
+          : `${m.name} bina mutual benefit ke sign nahi karega. Apna proposal clear rakhein.`
         : i === 0
-          ? `Good to meet everyone in ${group.name}, ${player.leaderName}. We can negotiate shared tariffs (default 18%), fix commodity prices, coordinate supply withholding, or sign a group pact.`
-          : `${m.name} is online — propose a specific rate, tariff %, or stockpile plan anytime.`,
+          ? `Every member in ${group.name} guards its own economy, ${player.leaderName}. Propose a specific tariff %, price target, or supply hold to see who supports and who pushes back.`
+          : `${m.name} expects concrete benefits before signing any group pact.`,
     })),
-    deal: {
-      id: uid('gdeal'),
-      type: 'GROUP_TRADE_PACT',
-      title: `${group.name} Free-Trade Cooperation`,
-      summary: `Activates Trade Pacts between all ${group.memberIds.length} group members.`,
-      relationDelta: 7,
-    },
   };
 }

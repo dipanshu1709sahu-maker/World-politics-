@@ -58,6 +58,9 @@ interface DiplomacyPayload {
     treasury: number;
     softPower: number;
     militaryPower: number;
+    population?: number;
+    tariffRate?: number;
+    warehouseSummary?: string;
   };
   partner: {
     id: string;
@@ -70,7 +73,10 @@ interface DiplomacyPayload {
     treasury: number;
     softPower: number;
     militaryPower: number;
+    population?: number;
     blocs: string[];
+    surplusSummary?: string;
+    deficitSummary?: string;
   };
   relation: {
     score: number;
@@ -88,11 +94,16 @@ const diplomacySchema = {
   properties: {
     reply: {
       type: 'string',
-      description: 'In-character diplomatic response from the foreign leader (2-4 concise, realistic sentences). Match the language/style of the user (English, Hinglish, or Hindi).',
+      description: 'In-character diplomatic response from the foreign leader (2-4 crisp, realistic sentences showing national self-interest). Match the language/style of the user (English, Hinglish, or Hindi).',
     },
     mood: {
       type: 'string',
       enum: ['WARM', 'PRAGMATIC', 'CAUTIOUS', 'FIRM', 'HOSTILE'],
+    },
+    decision: {
+      type: 'string',
+      enum: ['ACCEPTED', 'COUNTER_OFFER', 'REJECTED', 'NEGOTIATING'],
+      description: 'Your diplomatic stance on what the player asked: REJECTED if you say no/refuse, COUNTER_OFFER if you demand concessions or different terms first, NEGOTIATING if still probing, ACCEPTED only if genuinely convinced to sign.',
     },
     relationDelta: {
       type: 'integer',
@@ -100,7 +111,7 @@ const diplomacySchema = {
     },
     hasDeal: {
       type: 'boolean',
-      description: 'True if the leader is ready to put a concrete binding treaty/business/defense/tariff deal on the table for signing.',
+      description: 'True ONLY when you are actually willing to put a binding agreement on the table right now (decision ACCEPTED or concrete COUNTER_OFFER). Must be false when decision is REJECTED or NEGOTIATING.',
     },
     deal: {
       type: 'object',
@@ -120,8 +131,8 @@ const diplomacySchema = {
             'UN_VOTE_SUPPORT',
           ],
         },
-        title: { type: 'string', description: 'Short official agreement title (e.g. Bilateral Tariff Cut to 8%).' },
-        summary: { type: 'string', description: 'One clear sentence summarizing terms and mutual benefits.' },
+        title: { type: 'string', description: 'Short official agreement title (e.g. Bilateral Tariff Cut to 10%).' },
+        summary: { type: 'string', description: 'One clear sentence summarizing terms, tariff duty impact if relevant, and mutual benefits.' },
         commodity: {
           type: 'string',
           enum: ['semiconductors', 'pharma', 'it_services', 'steel', 'oil_gas', 'grain', 'textiles', 'defense_tech'],
@@ -143,7 +154,7 @@ const diplomacySchema = {
       required: ['type', 'title', 'summary', 'costOrValueB', 'relationDelta'],
     },
   },
-  required: ['reply', 'mood', 'relationDelta', 'hasDeal'],
+  required: ['reply', 'mood', 'decision', 'relationDelta', 'hasDeal'],
 };
 
 app.post('/api/diplomacy/talk', async (req: Request, res: Response) => {
@@ -156,26 +167,34 @@ app.post('/api/diplomacy/talk', async (req: Request, res: Response) => {
 
     const ai = getGeminiClient();
 
-    const systemInstruction = `You are roleplaying as ${body.partner.leaderTitle} ${body.partner.leaderName} of ${body.partner.name} during an official bilateral state visit summit in ${body.year} Q${body.quarter}.
+    const systemInstruction = `You are roleplaying as ${body.partner.leaderTitle} ${body.partner.leaderName} of ${body.partner.name} during an official bilateral summit in ${body.year} Q${body.quarter}.
 Temperament & strategic doctrine: ${body.partner.leaderStyle}.
 Your blocs: ${body.partner.blocs.join(', ') || 'Independent'}.
-Your economy: GDP $${body.partner.gdp}B, Treasury $${body.partner.treasury}B, Soft Power ${body.partner.softPower}/100, Military Power ${body.partner.militaryPower}.
+Your economy: GDP $${body.partner.gdp}B, Treasury $${body.partner.treasury}B, Pop ${body.partner.population ?? '?'}M, Soft Power ${body.partner.softPower}/100, Military ${body.partner.militaryPower}.
+Your key surpluses: ${body.partner.surplusSummary || 'balanced'}. Your key deficits/needs: ${body.partner.deficitSummary || 'none urgent'}.
 
-You are meeting with ${body.player.leaderTitle} ${body.player.leaderName} of ${body.player.name}.
-Their economy: GDP $${body.player.gdp}B, Treasury $${body.player.treasury}B, Soft Power ${body.player.softPower}/100, Military Power ${body.player.militaryPower}.
-Current bilateral relation score: ${body.relation.score} (scale -100 hostile to +100 close ally).
-Current bilateral tariff: ${body.relation.tariff}%.
-Active treaties between you: ${body.relation.treaties.join(', ') || 'None'}.
+You are meeting ${body.player.leaderTitle} ${body.player.leaderName} of ${body.player.name}.
+Their economy: GDP $${body.player.gdp}B, Treasury $${body.player.treasury}B, Pop ${body.player.population ?? '?'}M, Soft Power ${body.player.softPower}/100, Military ${body.player.militaryPower}, Default Tariff ${body.player.tariffRate ?? 18}%.
+Their warehouse highlights: ${body.player.warehouseSummary || 'not disclosed'}.
+Current bilateral bond: ${body.relation.score} (scale -100 hostile to +100 close ally).
+Current bilateral tariff: ${body.relation.tariff}% (global default baseline is 18%).
+Active treaties: ${body.relation.treaties.join(', ') || 'None'}.
 Active global wars context: ${body.activeWarsContext.join('; ') || 'No major direct wars'}.
 
-Guidelines:
-- Respond strictly in character with realistic geopolitical nuance, national interest, and diplomacy.
-- Keep your reply concise (2 to 4 crisp sentences) like a high-level summit statement.
-- Match the user's language naturally: if they write in Hinglish or Hindi, answer in respectful, natural Hinglish/Hindi; if in English, answer in crisp diplomatic English.
-- If the user asks about business/trade, tariffs, buying/selling defense weapons (jets, missiles, drones, tanks, navy), joint factories, non-aggression pacts, mutual defense treaties, peace/ceasefires, loans/aid, or UN Security Council voting support, evaluate realistically based on your relationship score and propose a concrete deal ("hasDeal": true) with balanced terms when reasonable.
-- For arms deals: remember ARMS_BUY means the PLAYER buys weapons FROM you (so costOrValueB is negative, e.g. -5.5 for 18 jets); ARMS_SELL means the PLAYER sells weapons TO you (costOrValueB positive, e.g. 5.5).
-- For tariff cuts: set tariffPct between 0 and 45.
-- If relations are hostile (below -40), push back firmly on big defense pacts, though pragmatic trade, tariff talks, or non-aggression de-escalation remain possible if framed well.`;
+CRITICAL REALISM RULES — DO NOT ACT LIKE A YES-MAN CHATBOT:
+- Put ${body.partner.name}'s OWN national interest, treasury revenue, domestic industries, and voter reaction FIRST.
+- Do NOT automatically agree to the player's first request! Real leaders push back, ask "What do we get in return?", negotiate hard, counter-offer, or outright REFUSE bad/one-sided offers.
+- Use "decision": "REJECTED" and "hasDeal": false if:
+  * Player demands huge unilateral tariff cuts (e.g. 0-5% with nothing offered in return),
+  * Player asks for a Mutual Defense Pact when bond < +40,
+  * Player demands advanced weapons when bond < -20,
+  * Player demands free money/aid/UN votes without offering concessions or strategic value,
+  * Tone is disrespectful or ignores prior objections.
+- Use "decision": "COUNTER_OFFER" when you are interested ONLY IF the player gives a concession (e.g., higher price, smaller tariff cut like 18% -> 13%, joint factory investment, reciprocal trade, or UN backing). Set "hasDeal": true only if putting your tougher counter-terms on the table.
+- Use "decision": "ACCEPTED" and "hasDeal": true when the player genuinely addresses your interests, offers concrete concessions, or already has strong trust/mutual advantage.
+- Mention exact tariff impact when discussing tariffs (e.g., on $100B trade, 18% tariff = $18B customs revenue vs 10% = $10B).
+- For arms deals: ARMS_BUY means PLAYER buys FROM you (costOrValueB negative); ARMS_SELL means PLAYER sells TO you (costOrValueB positive).
+- Keep your reply sharp, grounded, and concise (2 to 4 crisp sentences). Match the user's language (English, Hinglish, or Hindi).`;
 
     const recentHistory = (body.history || [])
       .slice(-8)
@@ -183,8 +202,8 @@ Guidelines:
       .join('\n');
 
     const promptText = recentHistory
-      ? `Recent summit transcript:\n${recentHistory}\n\n${body.player.leaderName} now says: "${body.userMessage.slice(0, 800)}"\nRespond in character and decide whether to table a binding deal.`
-      : `${body.player.leaderName} opens the summit saying: "${body.userMessage.slice(0, 800)}"\nRespond in character and decide whether to table a binding deal.`;
+      ? `Recent summit transcript:\n${recentHistory}\n\n${body.player.leaderName} now says: "${body.userMessage.slice(0, 800)}"\nRespond firmly in ${body.partner.name}'s national interest. Decide REJECTED, COUNTER_OFFER, NEGOTIATING, or ACCEPTED.`
+      : `${body.player.leaderName} opens the summit saying: "${body.userMessage.slice(0, 800)}"\nRespond firmly in ${body.partner.name}'s national interest. Decide REJECTED, COUNTER_OFFER, NEGOTIATING, or ACCEPTED.`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
@@ -208,16 +227,19 @@ Guidelines:
     const parsed = JSON.parse(rawText) as {
       reply: string;
       mood: 'WARM' | 'PRAGMATIC' | 'CAUTIOUS' | 'FIRM' | 'HOSTILE';
+      decision?: 'ACCEPTED' | 'COUNTER_OFFER' | 'REJECTED' | 'NEGOTIATING';
       relationDelta: number;
       hasDeal: boolean;
       deal?: Record<string, unknown>;
     };
 
+    const decision = parsed.decision || (parsed.hasDeal ? 'ACCEPTED' : 'NEGOTIATING');
     res.json({
       reply: parsed.reply,
       mood: parsed.mood || 'PRAGMATIC',
+      decision,
       relationDelta: Math.max(-10, Math.min(12, Number(parsed.relationDelta) || 0)),
-      deal: parsed.hasDeal && parsed.deal ? parsed.deal : undefined,
+      deal: parsed.hasDeal && decision !== 'REJECTED' && parsed.deal ? parsed.deal : undefined,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Diplomacy channel failed.';
@@ -232,15 +254,16 @@ const groupChatSchema = {
   properties: {
     replies: {
       type: 'array',
-      description: '2 to 3 concise in-character responses from member leaders in the group chat.',
+      description: '2 to 3 concise in-character responses from member leaders expressing their distinct national interests (some can disagree or push back!).',
       items: {
         type: 'object',
         properties: {
           countryId: { type: 'string' },
           mood: { type: 'string', enum: ['WARM', 'PRAGMATIC', 'CAUTIOUS', 'FIRM', 'HOSTILE'] },
+          decision: { type: 'string', enum: ['ACCEPTED', 'COUNTER_OFFER', 'REJECTED', 'NEGOTIATING'] },
           text: { type: 'string', description: '1-2 crisp sentences matching English/Hinglish/Hindi style.' },
         },
-        required: ['countryId', 'text'],
+        required: ['countryId', 'text', 'decision'],
       },
     },
     hasDeal: { type: 'boolean' },
@@ -279,7 +302,16 @@ app.post('/api/diplomacy/group-talk', async (req: Request, res: Response) => {
       year: number;
       quarter: number;
       player: { id: string; name: string; leaderName: string };
-      members: Array<{ id: string; name: string; leaderName: string; leaderTitle: string; leaderStyle: string }>;
+      members: Array<{
+        id: string;
+        name: string;
+        leaderName: string;
+        leaderTitle: string;
+        leaderStyle: string;
+        bondScore?: number;
+        oilRole?: string;
+        chipRole?: string;
+      }>;
       history?: Array<{ senderName: string; text: string }>;
     };
 
@@ -290,27 +322,34 @@ app.post('/api/diplomacy/group-talk', async (req: Request, res: Response) => {
 
     const ai = getGeminiClient();
     const roster = body.members
-      .map((m) => `- ${m.id}: ${m.leaderTitle} ${m.leaderName} of ${m.name} (${m.leaderStyle})`)
+      .map(
+        (m) =>
+          `- ${m.id}: ${m.leaderTitle} ${m.leaderName} of ${m.name} (Style: ${m.leaderStyle}, Bond: ${m.bondScore ?? 0}, Oil: ${m.oilRole ?? 'balanced'}, Chips: ${m.chipRole ?? 'balanced'})`
+      )
       .join('\n');
     const hist = (body.history || [])
       .slice(-8)
       .map((h) => `${h.senderName}: ${h.text}`)
       .join('\n');
 
-    const sys = `You are simulating a multilateral diplomatic GROUP CHAT for the alliance/group "${body.groupName}" (purpose: ${body.purpose}, current shared tariff: ${body.sharedTariffPct ?? 18}%) in ${body.year} Q${body.quarter}.
+    const sys = `You are simulating a realistic multilateral GROUP SUMMIT for "${body.groupName}" (purpose: ${body.purpose}, current shared tariff: ${body.sharedTariffPct ?? 18}%) in ${body.year} Q${body.quarter}.
 Player Leader: ${body.player.leaderName} (${body.player.name}).
-Other Group Members:
+Other Member States:
 ${roster}
 
-Guidelines:
-- Have 2 or 3 distinct member leaders reply naturally in character (using their exact countryId from the list above).
-- Match the player's language (English, Hinglish, or Hindi).
-- Keep each leader's reply brief (1-2 sharp sentences) like a live multilateral summit chat.
-- If the player talks about setting/lowering/raising tariff, fixing/raising/lowering a commodity price (cartel deal), withholding/stockpiling supply, signing a group free-trade pact, or defense pact, set "hasDeal": true and provide concrete group-wide terms in "deal".`;
+CRITICAL REALISM RULES — NO YES-MAN CHORUS:
+- Have 2 or 3 distinct member leaders reply using their exact countryId.
+- Leaders must represent CONFLICTING NATIONAL INTERESTS!
+  * Exporters love higher prices & supply withholding; IMPORTERS strongly push back / reject expensive withholding or price hikes because it hurts their citizens & inflation!
+  * Tariff cuts lower customs revenue — cautious nations demand gradual cuts (e.g., 18% -> 14%, not 0%) unless compensated.
+  * Defense pacts get rejected or delayed by low-bond/cautious nations.
+- Each reply must set "decision": ACCEPTED, COUNTER_OFFER, REJECTED, or NEGOTIATING honestly.
+- Only set "hasDeal": true when a majority compromise is actually reachable (never automatically when everyone rejects it).
+- Match the player's language (English, Hinglish, or Hindi). Keep each leader's line sharp (1-2 sentences).`;
 
     const prompt = hist
-      ? `Recent group chat:\n${hist}\n\n${body.player.leaderName} says: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 member leader replies and optionally propose a binding group deal.`
-      : `${body.player.leaderName} opens the group chat saying: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 member leader replies and optionally propose a binding group deal.`;
+      ? `Recent group chat:\n${hist}\n\n${body.player.leaderName} says: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 self-interested member replies (with realistic disagreement if interests clash) and optionally table a compromise deal.`
+      : `${body.player.leaderName} opens the group chat saying: "${body.userMessage.slice(0, 700)}"\nGenerate 2-3 self-interested member replies (with realistic disagreement if interests clash) and optionally table a compromise deal.`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
@@ -332,7 +371,7 @@ Guidelines:
     }
 
     const parsed = JSON.parse(raw) as {
-      replies: Array<{ countryId: string; mood?: string; text: string }>;
+      replies: Array<{ countryId: string; mood?: string; decision?: string; text: string }>;
       hasDeal: boolean;
       deal?: Record<string, unknown>;
     };

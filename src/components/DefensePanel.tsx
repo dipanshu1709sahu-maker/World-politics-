@@ -76,32 +76,44 @@ export const DefensePanel: React.FC<DefensePanelProps> = ({
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-5 space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#23324A] pb-4">
-        <div>
-          <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#F8FAFC] flex items-center gap-2">
-            <span>{isHi ? 'रक्षा, हथियार रिसर्च और युद्ध' : 'Defense, R&D Lab & Warfare'}</span>
-            <InfoButton topic="military" language={state.language} />
-          </h2>
-          <p className="text-xs text-[#91A0B8] mt-1">
-            {isHi
-              ? 'नए हथियार रिसर्च करें, युद्ध में असली नुकसान देखें, और जीते हुए देश को कॉलोनी बनाएं।'
-              : 'Research advanced weapons, manage real war attrition, trade arms, and govern captured colonies.'}
-          </p>
-        </div>
-        <div className="flex items-center gap-4 sm:gap-6 font-mono-num text-xs">
+      <div className="relative rounded-lg border border-[#23324A] overflow-hidden">
+        <img
+          src="/src/assets/images/defense_command_deck_1798598379887.jpg"
+          alt=""
+          referrerPolicy="no-referrer"
+          className="absolute inset-0 w-full h-full object-cover opacity-32 pointer-events-none"
+        />
+        <div className="absolute inset-0 bg-gradient-to-r from-[#0B1220]/96 via-[#0B1220]/82 to-[#0B1220]/90 pointer-events-none" />
+        <div className="relative p-4 sm:p-5 flex flex-wrap items-end justify-between gap-4">
           <div>
-            <div className="text-[#91A0B8]">Power Rating</div>
-            <div className="text-base font-semibold text-[#FBBF24]">{computeMilitaryPower(player.military)}</div>
-          </div>
-          <div>
-            <div className="text-[#91A0B8]">R&amp;D Points</div>
-            <div className="text-base font-semibold text-[#60A5FA]">
-              {player.researchPoints} <span className="text-[11px] font-normal text-[#91A0B8]">(+{rpPerQuarter}/Q)</span>
+            <div className="text-[11px] font-mono-num uppercase tracking-wider text-[#F87171]">
+              Strategic Defense Command
             </div>
+            <h2 className="font-display text-xl sm:text-2xl font-semibold text-[#F8FAFC] flex items-center gap-2 mt-0.5">
+              <span>{isHi ? 'रक्षा, हथियार रिसर्च और युद्ध' : 'Defense, R&D Lab & Warfare'}</span>
+              <InfoButton topic="military" language={state.language} />
+            </h2>
+            <p className="text-xs text-[#CBD5E1] mt-1">
+              {isHi
+                ? 'नए हथियार रिसर्च करें, युद्ध में असली नुकसान देखें, और जीते हुए देश को कॉलोनी बनाएं।'
+                : 'Research advanced weapons, manage real war attrition, trade arms, and govern captured colonies.'}
+            </p>
           </div>
-          <div>
-            <div className="text-[#91A0B8]">Nukes</div>
-            <div className="text-base font-semibold text-[#F8FAFC]">{player.military.nukes}</div>
+          <div className="flex items-center gap-4 sm:gap-6 font-mono-num text-xs bg-[#0B1220]/70 border border-[#2A3C58]/70 px-3.5 py-2 rounded-md">
+            <div>
+              <div className="text-[#91A0B8]">Power Rating</div>
+              <div className="text-base font-semibold text-[#FBBF24]">{computeMilitaryPower(player.military)}</div>
+            </div>
+            <div>
+              <div className="text-[#91A0B8]">R&amp;D Points</div>
+              <div className="text-base font-semibold text-[#60A5FA]">
+                {player.researchPoints} <span className="text-[11px] font-normal text-[#91A0B8]">(+{rpPerQuarter}/Q)</span>
+              </div>
+            </div>
+            <div>
+              <div className="text-[#91A0B8]">Nukes</div>
+              <div className="text-base font-semibold text-[#F8FAFC]">{player.military.nukes}</div>
+            </div>
           </div>
         </div>
       </div>
